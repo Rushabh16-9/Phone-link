@@ -155,6 +155,9 @@ pub struct WebShareConfig {
     pub text: PageText,
     /// The TCP port to listen on; 0 lets the OS pick one.
     pub port: u16,
+    /// Optional PIN gate (e.g. 4-6 digits) required by visitors to list,
+    /// download, or upload files.
+    pub pin: Option<String>,
 }
 
 /// What an offered item is.
@@ -317,6 +320,7 @@ impl fmt::Debug for WebShare {
 
 struct Inner {
     token: String,
+    pin: Option<String>,
     text: PageText,
     receive_dir: Option<PathBuf>,
     staging_dir: PathBuf,
@@ -406,6 +410,7 @@ impl WebShare {
         }
         let inner = Arc::new(Inner {
             token,
+            pin: config.pin.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()),
             text: config.text,
             receive_dir: config.receive_dir,
             staging_dir: config.staging_dir,

@@ -51,6 +51,7 @@ pub mod relays;
 pub mod remote;
 mod resync;
 mod ring;
+pub mod scratchpad;
 mod session;
 mod sms;
 pub mod storage;

@@ -129,6 +129,7 @@ fn test_inner(
         closed: CancellationToken::new(),
         next_activity: AtomicU64::new(1),
         zip_cache: Mutex::new(None),
+        pin: None,
     }
 }
 
@@ -624,4 +625,27 @@ fn only_nearby_browsers_are_admitted() {
     let tailnet = vec!["192.168.1.20/24".parse().unwrap(), "100.64.1.2/32".parse().unwrap()];
     let on_tailnet = test_inner(None, PathBuf::new(), tailnet, Arc::new(|| {}));
     assert!(on_tailnet.admits("100.101.102.103".parse().unwrap()), "another device on this tailnet");
+}
+
+#[test]
+fn pin_gate_requires_matching_pin() {
+    let make_head = |target: &str, hdr: Option<&str>| {
+        let mut headers = HashMap::new();
+        if let Some(p) = hdr {
+            headers.insert("x-share-pin".to_string(), p.to_string());
+        }
+        serve::Head {
+            method: "GET".into(),
+            target: target.into(),
+            headers,
+            rest: Vec::new(),
+        }
+    };
+    let mut inner = test_inner(None, PathBuf::new(), Vec::new(), Arc::new(|| {}));
+    assert!(serve::pin_ok(&inner, &make_head("/", None)), "no pin configured allows access");
+    inner.pin = Some("4829".into());
+    assert!(!serve::pin_ok(&inner, &make_head("/", None)));
+    assert!(!serve::pin_ok(&inner, &make_head("/", Some("0000"))));
+    assert!(serve::pin_ok(&inner, &make_head("/", Some("4829"))));
+    assert!(serve::pin_ok(&inner, &make_head("/?pin=4829", None)));
 }
