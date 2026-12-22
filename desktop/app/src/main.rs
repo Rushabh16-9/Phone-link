@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agents;
+mod ai_assistant;
 mod app_badge;
 #[cfg(test)]
 mod app_links;
@@ -23,6 +24,7 @@ mod bootstrap;
 mod bridge;
 mod call_audio;
 mod call_audio_test;
+mod call_screening;
 mod call_volume;
 mod calls;
 mod camera_window;
@@ -34,6 +36,7 @@ mod core_host;
 mod crash_events;
 mod deck;
 mod deck_images;
+mod desk_mode;
 #[cfg(debug_assertions)]
 mod dev_qml;
 mod disconnect_alerts;
@@ -86,6 +89,7 @@ pub(crate) use nectarlink_desktop_logic::palette;
 mod paste;
 mod pc_audio_stream;
 mod pc_battery;
+mod pc_hud;
 mod pc_mirror;
 mod pc_mute;
 mod pc_notifications;
@@ -118,6 +122,7 @@ mod ring_sound;
 pub(crate) use nectarlink_desktop_logic::search;
 pub(crate) use nectarlink_desktop_logic::section_status;
 mod send_to;
+mod smart_search;
 mod settings;
 mod setup;
 mod startup;
