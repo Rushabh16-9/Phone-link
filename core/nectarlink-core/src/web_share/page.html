@@ -105,6 +105,7 @@ a.button:focus-visible, label.button:focus-within, button.button:focus-visible {
     <h2 id="send-heading"></h2>
     <div id="drop" class="drop">
       <label class="button"><span id="choose"></span><input id="picker" type="file" multiple></label>
+      <label class="button" style="margin-left:8px"><span>Folder</span><input id="folder-picker" type="file" webkitdirectory multiple></label>
       <p id="drop-hint"></p>
     </div>
     <div id="sent" class="card" style="margin-top: 12px" hidden></div>
@@ -338,6 +339,13 @@ a.button:focus-visible, label.button:focus-within, button.button:focus-visible {
     send(event.target.files);
     event.target.value = "";
   });
+  var folderPicker = el("folder-picker");
+  if (folderPicker) {
+    folderPicker.addEventListener("change", function (event) {
+      send(event.target.files);
+      event.target.value = "";
+    });
+  }
   var drop = el("drop");
   drop.addEventListener("dragover", function (event) {
     event.preventDefault();

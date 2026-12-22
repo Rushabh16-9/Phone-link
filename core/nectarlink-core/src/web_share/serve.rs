@@ -133,12 +133,35 @@ fn same_token(given: &str, token: &str) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Whether the request satisfies the optional share PIN (`X-Share-Pin` header
+/// or `pin=` query parameter) using constant-time comparison.
+pub(super) fn pin_ok(inner: &Inner, head: &Head) -> bool {
+    let Some(expected) = inner.pin.as_deref() else { return true };
+    if let Some(given) = head.headers.get("x-share-pin") {
+        return same_token(given, expected);
+    }
+    if let Some((_, query)) = head.target.split_once('?')
+        && let Some((_, given)) = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "pin")
+    {
+        return same_token(&given, expected);
+    }
+    false
+}
+
 pub(super) async fn serve(inner: &Inner, mut stream: TcpStream, peer: IpAddr) {
     let Ok(Ok(Some(head))) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut stream)).await else {
         return;
     };
     let head_only = head.method == "HEAD";
-    let _ = match route(&inner.token, &head.method, &head.target) {
+    let routed = route(&inner.token, &head.method, &head.target);
+    if !matches!(routed, Route::Page | Route::AddSlash | Route::NotFound | Route::BadMethod)
+        && !pin_ok(inner, &head)
+    {
+        let _ = respond(&mut stream, 401, "Unauthorized", "application/json", &[], b"{\"pinRequired\":true}", head_only).await;
+        let _ = tokio::time::timeout(STALL_TIMEOUT, stream.shutdown()).await;
+        return;
+    }
+    let _ = match routed {
         Route::Page => {
             let page = PAGE.as_bytes();
             respond(

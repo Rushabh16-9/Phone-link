@@ -101,7 +101,7 @@ pub fn start(files: Vec<PathBuf>, texts: Vec<String>, receive: bool) {
     changed();
     let staging = staging_dir(receive_dir.as_deref());
     let config =
-        WebShareConfig { files, texts, receive_dir, staging_dir: staging, text: page_text(), port: 0 };
+        WebShareConfig { files, texts, receive_dir, staging_dir: staging, text: page_text(), port: 0, pin: None };
     core_host::spawn(async move {
         let (started, kept_out) = tokio::join!(
             WebShare::start(config, Arc::new(changed)),
