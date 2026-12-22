@@ -245,6 +245,19 @@ impl NectarlinkNode {
         self.run(async move { Ok(node.dismiss_notification(id, key).await?) }).await
     }
 
+    /// Runs an action button or inline reply on a paired device's notification (`notify.action`).
+    pub async fn run_peer_notification_action(
+        &self,
+        id: String,
+        key: String,
+        action: String,
+        reply: Option<String>,
+    ) -> Result<()> {
+        let id = parse_id(&id)?;
+        let node = self.node.clone();
+        self.run(async move { Ok(node.run_notification_action(id, key, action, reply).await?) }).await
+    }
+
     pub fn capabilities(&self, id: String) -> Result<Vec<Feature>> {
         Ok(features(&self.node.capabilities(parse_id(&id)?)?))
     }

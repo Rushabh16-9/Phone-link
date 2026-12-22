@@ -275,6 +275,10 @@
             android:name=".notifications.PcNotificationPoster$DismissReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".notifications.PcNotificationPoster$ActionReceiver"
+            android:exported="false" />
+
         <!-- Snooze 15 min and Dismiss on the phone's own charging limit alerts (#1219). -->
         <receiver
             android:name=".notifications.PhoneBatteryAlerts$ActionReceiver"
