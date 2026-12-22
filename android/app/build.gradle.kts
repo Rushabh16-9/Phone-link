@@ -74,7 +74,7 @@ android {
     compileSdk {
         version = release(37) { minorApiLevel = 1 }
     }
-    ndkVersion = "30.0.16248370"
+    ndkVersion = (findProperty("nectarlink.ndkVersion") as String?) ?: "30.0.16248370"
 
     defaultConfig {
         applicationId = "app.nectarlink"
