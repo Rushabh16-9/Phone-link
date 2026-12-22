@@ -449,4 +449,30 @@ mod tests {
         assert_eq!(preferred(&devices, None).as_deref(), Some("nectarlink:virtual_mic"));
         assert_eq!(preferred(&devices, Some("spk")).as_deref(), Some("spk"));
     }
+
+    #[test]
+    fn noise_gate_silences_low_floor_and_keeps_speech() {
+        let mut quiet = samples(&[12, -15, 20, -10]);
+        apply_noise_gate(&mut quiet, 80);
+        assert_eq!(read(&quiet), [0, 0, 0, 0]);
+
+        let mut speech = samples(&[2000, -2500, 1800, -1900]);
+        apply_noise_gate(&mut speech, 80);
+        assert_eq!(read(&speech), [2000, -2500, 1800, -1900]);
+    }
+}
+
+/// Attenuates low-level background hiss below `threshold` while leaving speech untouched.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_noise_gate(pcm: &mut [u8], threshold: i16) {
+    let peak = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b).saturating_abs())
+        .max()
+        .unwrap_or(0);
+    if peak < threshold {
+        pcm.fill(0);
+    }
 }
