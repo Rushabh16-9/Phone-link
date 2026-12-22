@@ -1,0 +1,151 @@
+# Storage and Retention
+
+NectarLink persists all relational state in an embedded SQLite database (`nectarlink.db`) managed by `core/nectarlink-core/src/store/` (tables and migrations in `store/schema.rs`), supplemented by a `KeyProtector`-encrypted clipboard vault (`core/nectarlink-core/src/clipboard_history/`) and bounded desktop notification state files (`desktop/app/src/notification_store.rs`).
+
+## Data Directory Layout
+
+- **Windows (`%LOCALAPPDATA%\Nectarlink`)** or custom `--data-dir`
+- **Android (`context.filesDir`)**
+
+```text
+<data_dir>/
+├── identity.key                  Ed25519 secret key (NLK1 header + DPAPI/Keystore ciphertext)
+├── nectarlink.db                 SQLite database (WAL mode, schema v13)
+├── clipboard_history.enc         KeyProtector-encrypted clipboard index (NLCB\x01 header)
+├── clipboard_images/
+│   └── <clip_id>.enc             KeyProtector-encrypted PNG/image payloads (NLCI\x01 header)
+├── incoming/
+│   └── <peer_id>/<transfer_id>/  In-flight .part files for resumable transfers
+├── queue_staging/
+│   └── <queue_id>/               Staged copies of ephemeral Android ContentResolver FDs
+├── notification-rules.json       Per-app notification mute/banner rules (desktop)
+├── notification-history.json     24-hour notification history cache (desktop)
+└── api-token.json                256-bit Bearer token for opt-in localhost HTTP API (desktop)
+```
+
+## SQLite Schema (v13)
+
+Configured in `Store::open` (`core/nectarlink-core/src/store/mod.rs`) with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA busy_timeout = 5000`, `PRAGMA journal_size_limit = 1048576`, `PRAGMA temp_store = MEMORY`, `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, and `PRAGMA user_version = 13` (`MIGRATIONS.len()` in `store/schema.rs`). The database contains 10 application tables: 6 use SQLite `STRICT` typing (`peers`, `peer_toggles`, `timeline`, `meta`, `unlock_vault`, `unlock_forget_pending`) and 4 do not (`chat_threads`, `chat_messages`, `send_queue`, `cancelled_transfers`):
+
+| Table | `STRICT` | Primary Key | Purpose | Retention & Bounding Policy |
+|---|---|---|---|---|
+| `peers` | Yes | `id BLOB` | Paired devices (32-byte Ed25519 `id`, `name`, `kind`, `os`, `os_ver`, `model`, `accent`, `paired_at`, `last_seen`, `last_addrs`, `caps`, `power`, `wake_info`, `screen`, `install_id`) | Removed immediately upon `unpair` (`ON DELETE CASCADE` cleans child rows in `peer_toggles`, `unlock_vault`, and `unlock_forget_pending`) |
+| `peer_toggles` | Yes | `(peer, toggle)` | Per-device capability toggle overrides (`peer BLOB`, `toggle TEXT`, `enabled INTEGER`) | Cascade-deleted when parent `peers` row is removed |
+| `timeline` | Yes | `id INTEGER` | Unified cross-device activity log (`kind`, `device_id BLOB`, `device_name`, `incoming`, `timestamp`, `title`, `detail`, `target`, `size_bytes`, `duration_secs`, `ref_id`) | Indexed by `(timestamp DESC, id DESC)`; supports substring filtering (`search_timeline`) and clear actions |
+| `meta` | Yes | `key TEXT` | Local device name (`device_name`) and global key-value settings | Permanent per installation |
+| `chat_threads` | No | `(peer, thread_id)` | Unified `MessagingStyle` notification conversations (`app`, `app_name`, `notification_key`, `reply_action_id`, `title`, `is_group`, `snippet`, `last_sender`, `updated_ms`, `unread`, `active`, `avatar`, `app_icon`) | Pruned after 90 days (`CHAT_RETENTION_MS`) and capped at `MAX_CHAT_THREADS_PER_PEER = 200` |
+| `chat_messages` | No | `id INTEGER` | Individual messages within `chat_threads` (`peer`, `thread_id`, `sender`, `text`, `time_ms`, `self_sent`, `avatar`, `deleted`) | Capped at `MAX_CHAT_MESSAGES_PER_THREAD = 200` per thread, pruned with parent thread; `deleted` hides user-deleted rows so repeated notifications do not re-add them |
+| `send_queue` | No | `id TEXT` | Persistent bidirectional FIFO outbound delivery queue (`seq`, `peer_id`, `kind`, `status`, `created_at`, `expires_at`, `next_retry_ms`, `attempts`, `title`, `detail`, `payload_json`, `payload_blob`, `bytes_total`, `bytes_done`, `files_total`, `files_done`, `error_msg`, `staged_bytes`) | Active items capped at `200` items / `10 GiB` of `staged_bytes`; terminal history pruned at `100` rows (`MAX_QUEUE_HISTORY_ITEMS`) |
+| `unlock_vault` | Yes | `(peer, user)` | Sealed Windows unlock password and phone-wrapped key per paired phone and Windows user (`nonce`, `sealed`, `wrapped`, `enrolled_at`; ADR 0009) | Cascade-deleted on unpair or removed when unlock enrollment is forgotten |
+| `unlock_forget_pending` | Yes | `id INTEGER` | Pending unlock-key forget notifications (`peer`, `kind`, `user`, unique on `(peer, kind, user)`) queued while the peer is offline and delivered on next connect | Cascade-deleted on unpair; each row is removed once delivered |
+| `cancelled_transfers` | No | `(peer_id, transfer_id)` | Transfer IDs cancelled by either side (`cancelled_at`, `notify_peer`), so a lost `files.cancel` or a late `files.offer` never restarts a cancelled transfer after a reconnect or restart; `notify_peer = 1` marks local cancels still to be sent to the peer | Pruned at startup after 30 days (`CANCELLED_TRANSFER_RETENTION_SECS`) and capped at the newest 4,096 rows; deleted with the device on unpair |
+
+### Schema Migrations (`migrate`)
+
+`Store::open` checks `PRAGMA user_version` and refuses to open a database created by a newer schema (`user_version > MIGRATIONS.len()`). Otherwise it applies each pending migration in `MIGRATIONS` (`v1` → `v13`) inside its own transaction and bumps `PRAGMA user_version`:
+
+- **v1**: `peers` (`STRICT`).
+- **v2**: `peers.caps`, `peers.power`, and `peer_toggles` (`STRICT`).
+- **v3**: `peers.wake_info` (Wake-on-LAN adapter MAC and broadcast addresses).
+- **v4**: `peers.screen` (measured front-screen geometry).
+- **v5**: `timeline` (`STRICT`) and `meta` (`STRICT`).
+- **v6**: `chat_threads` and `chat_messages`.
+- **v7**: `send_queue`.
+- **v8**: `peers.install_id` — the install ID the other device gave this one (from 0.1.7 made for this device alone, from a secret it keeps; before that, one salted hash of its Android ID or Windows machine GUID for every peer; protocol §9.6), used only to replace the old entry when the same device is paired again (`cleanup_peers` merges by install ID and device kind, never by name).
+- **v9**: `unlock_vault` (`STRICT`, ADR 0009).
+- **v10**: `chat_messages.deleted` (keeps rows deleted on the PC hidden so repeated notifications do not bring them back).
+- **v11**: `send_queue.staged_bytes` (counts only bytes NectarLink holds copies of toward the 10 GiB cap, backfilling existing active/history file rows).
+- **v12**: `unlock_forget_pending` (`STRICT`, queues Windows/Linux unlock key forgets for offline peers).
+- **v13**: `cancelled_transfers` (keeps cancelled transfer IDs across restarts and reconnects, with the cancels still to be sent).
+
+## Unified Conversations (`chat_threads` & `chat_messages`)
+
+When an Android notification uses `Notification.MessagingStyle` (such as WhatsApp, Signal, Telegram, Messages, Discord, or Slack), `NotificationReader.kt` extracts the conversation metadata, participant messages, and `RemoteInput` reply capability.
+
+- `Store::upsert_chat_from_notification` upserts the thread header in `chat_threads` and deduplicates message turns in `chat_messages` by `(peer, thread_id, msg_key)`.
+- When the user replies from the desktop **Conversations** view (`chat.send`), the outgoing reply is appended with `is_self = 1` and routed to the Android `RemoteInput` pending intent.
+- Automatic maintenance (`prune_chat_tables`) enforces:
+  - **Age limit**: `CHAT_RETENTION_MS = 90 * 86_400 * 1,000` (90 days).
+  - **Thread cap**: `MAX_CHAT_THREADS_PER_PEER = 200` most recent threads per device.
+  - **Message cap**: `MAX_CHAT_MESSAGES_PER_THREAD = 200` most recent messages per thread.
+
+## Desktop Notification History (`desktop/app/src/notification_store.rs`)
+
+In addition to SQLite conversation threads, the desktop app maintains fast JSON-backed stores for live toast rules and recent notifications:
+
+- `notification-rules.json`: Stores `Rules { history: bool, apps: BTreeMap<String, AppEntry> }` where each `AppEntry` maps `<package_name>` to `AppRule` (`Show`, `Quiet`, or `Hidden`).
+- `notification-history.json`: Retains up to `MAX_HISTORY = 300` history entries (alongside up to `MAX_NOTIFICATIONS = 200` active notifications in memory) and automatically prunes entries older than 24 hours (`HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000`) on load and save.
+
+## Persistent Bidirectional Send Queue (`send_queue`)
+
+Implemented across `core/nectarlink-core/src/store/queue.rs`, `core/nectarlink-core/src/node/queue.rs`, and `core/nectarlink-core/src/transfer/`.
+
+Whenever a user sends files, folders, links, clipboard payloads, voice recordings, handoff documents, task alerts, or camera requests while the target device is offline (or when the connection drops before the request goes out, or mid-operation for at-least-once items), NectarLink enqueues the action into `send_queue` and delivers it automatically when a session is established. Links are at-most-once: a link that already went out on the wire before its answer was lost is neither queued nor retried, so it never opens twice.
+
+### Queue Item Kinds and Default TTLs (`QueueKind`)
+
+| `QueueKind` | Wire Value | Default TTL | Description |
+|---|---|---|---|
+| `QueueKind::Files` | `"files"` | 7 days (`604,800,000 ms`) | One or more files (`QueuePayload::Files`) |
+| `QueueKind::Folder` | `"folder"` | 7 days (`604,800,000 ms`) | Directory tree with relative paths (`QueuePayload::Files { is_folder: true }`) |
+| `QueueKind::HandoffDocument` | `"handoff_document"` | 7 days (`604,800,000 ms`) | Document file + reading position (`page`, `scroll_y`) |
+| `QueueKind::Recording` | `"recording"` | 7 days (`604,800,000 ms`) | Voice or audio recording file |
+| `QueueKind::Clipboard` | `"clipboard"` | 24 hours (`86,400,000 ms`) | Text clipboard payload (`QueuePayload::ClipboardText`) |
+| `QueueKind::ClipboardImage` | `"clipboard_image"` | 24 hours (`86,400,000 ms`) | Image clipboard payload (`QueuePayload::ClipboardImage`) |
+| `QueueKind::Link` | `"link"` | 24 hours (`86,400,000 ms`) | URL + optional title (`QueuePayload::Link`) |
+| `QueueKind::TaskNotify` | `"task_notify"` | 24 hours (`86,400,000 ms`) | Long-running command/task completion alert (`QueuePayload::TaskNotify`) |
+| `QueueKind::CameraRequest` | `"camera_request"` | 2 minutes (`120,000 ms`) | Interactive remote camera capture request (`QueuePayload::CameraRequest`) |
+
+### Queue States (`QueueStatus`)
+
+```text
+           enqueue_item()
+                 │
+                 ▼
+            [ waiting ] ◄─────────────── retry_send_queue_item()
+             │       │                   or reset_interrupted_sending()
+  TTL passed │       │ peer online &
+             │       │ next_retry_ms <= now
+             │       ▼
+             │  [ sending ]
+             │   │       │
+             │   │ ok    │ transport drop / integrity error / max attempts
+             │   ▼       ▼
+             │ (deleted) [ failed ]
+             ▼
+         [ expired ]
+```
+
+- Successfully delivered items are deleted from `send_queue` (`complete_send_queue_item`) and recorded in `timeline` as completed transfers.
+- Failed or expired items remain visible in the UI (`failed` / `expired`) so the user can inspect the error reason, click **Retry**, or remove them; completed/failed/expired history is capped at `MAX_QUEUE_HISTORY_ITEMS = 100`.
+
+### Ordering, Replacement, and Capacity Guarantees
+
+1. **Strict Per-Peer FIFO Sequencing**: Every item receives a monotonically increasing `seq` number (`idx_send_queue_peer_fifo` on `(peer, status, seq ASC)`). Items for a given peer are drained strictly in `seq` order, while queues for different peers drain independently in parallel.
+2. **In-Place Clipboard Replacement**: If a peer already has a `waiting` item with `kind IN ('clipboard', 'clipboard_image')`, copying a new text or image clip replaces the existing row in place and preserves its `seq` slot instead of piling up stale clipboard states. Previously staged temporary clipboard image files are cleaned up before replacement.
+3. **Capacity Limits**:
+   - Maximum active (`waiting` + `sending`) items across the queue: `MAX_QUEUE_ACTIVE_ITEMS = 200`.
+   - Maximum active file bytes across the queue: `MAX_QUEUE_ACTIVE_BYTES = 10 GiB` (`10 * 1024 * 1024 * 1024` bytes).
+   - Maximum queued clipboard image size: `MAX_QUEUE_CLIPBOARD_IMAGE_BYTES = 50 MiB` in `store/queue.rs` (`clip::MAX_IMAGE_BYTES = 32 MiB` on the wire).
+4. **Pre-Send File Integrity Verification (`QueuedFileSpec::verify_integrity`)**: When a file is enqueued, `Store` records its `size` and last-modified timestamp (`mtime_ms`). Immediately before opening the QUIC stream, `verify_integrity` re-stats the path; if the file was deleted, truncated, or modified after queueing, the item transitions to `QueueStatus::Failed` with a descriptive error rather than streaming corrupt or unintended data.
+5. **Ephemeral File Descriptor Staging (`stage_file_for_queue`)**: On Android, files shared from `content://` URIs may be backed by transient `ContentResolver` file descriptors that close when the share activity finishes. `Node` copies transient inputs into `<data_dir>/queue_staging/<queue_id>/<idx>_<sanitized_name>` (`staged: true`) and deletes the staging directory (`cleanup_staging_id`) as soon as the item completes, is canceled, or is pruned.
+6. **Crash Recovery and Zero-Polling Coordinator**:
+   - On startup, `Store::reset_interrupted_sending` resets any item left in `'sending'` state by a previous process crash back to `'waiting'` (`next_retry_ms = 0`).
+   - The background queue coordinator (`node/queue.rs`) never busy-polls SQLite: it computes the exact next wakeup deadline (`Store::next_queue_wake_ms`) across pending retry timers and TTL expirations, and awaits `std::future::pending()` when the queue is empty until woken by `queue_notify` (triggered on enqueue, retry, or peer session connection).
+7. **At-Most-Once Link Delivery**: Links only enter `send_queue` when they certainly never went out (the peer is offline, or the session closed before the `link.open` request was written). Once a `link.open` request goes out on the wire, directly or when draining `send_queue`, a lost answer fails the direct call, or marks the queued row `'failed'` (reason `Sent, but the device didn't answer`) without retrying, so a link never opens twice and the user can still send it again. A request counts as out once the session's writer takes it from the outbox: one still waiting there when the session ends never goes out and stays queued. Clips, task alerts, and camera requests remain at-least-once.
+
+### Sealed Queue Content (`QueueSeal`)
+
+Clipboard text and images, links and task alerts in `send_queue` are sealed with the platform `KeyProtector` before they reach SQLite: `payload_json` holds `sealed1:` and base64, `payload_blob` holds sealed bytes, and `title` and `detail` hold a plain label, with the real ones worked out when the row is read. Rows from older versions are sealed at startup, followed by `VACUUM`, and `secure_delete` is on. These kinds are deleted when they expire rather than kept as `expired`. Clearing clipboard history removes waiting clips, and clearing everything also removes waiting links and alerts. File items keep their names and paths in the clear, and stay for Retry.
+
+## Encrypted Clipboard History (`clipboard_history/`)
+
+Recent clipboard items are persisted in `<data_dir>/clipboard_history.enc` and `<data_dir>/clipboard_images/<id>.enc`:
+
+- **At-Rest Protection (`KeyProtector`)**: Both the CBOR index (`clipboard_history.enc`, prefixed with 5-byte magic header `NLCB\x01`) and each image file (`clipboard_images/<id>.enc`, prefixed with 5-byte magic header `NLCI\x01`) are sealed directly via `KeyProtector::seal` and `KeyProtector::open` (`DpapiKeyProtector` using Windows DPAPI tied to the user logon credential on Windows, or `KeystoreKeyProtector` using AES-256-GCM inside Android Keystore on Android).
+- **Atomic Writes**: Updates write to `.tmp` files (`clipboard_history.enc.tmp` and `<id>.enc.tmp`) and atomically rename them into place.
+- **Retention Limits**:
+  - Up to `MAX_ENTRIES = 50` entries.
+  - Automatic 7-day expiration (`RETENTION_SECS = 7 * 24 * 60 * 60`).
+  - Maximum single image size: `MAX_IMAGE_BYTES = 16 MiB`; maximum total image vault size: `MAX_TOTAL_IMAGE_BYTES = 128 MiB`.
+- **Sensitive Content Filtering**: Clips flagged as sensitive (`ClipMeta::is_sensitive`, such as password manager entries with `ClipboardDescription` / `ExcludeClipboardContentFromMonitorProcessing`) or one-time passcodes (OTPs) are excluded from persistent history.

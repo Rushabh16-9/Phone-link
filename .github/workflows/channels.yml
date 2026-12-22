@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A release published (by a maintainer, from the release workflow's draft):
+# the stable channel's feed points at it, where installs on Stable find it
+# (write-feed.py, publish-feed.sh). Run by hand to point it at a given
+# release again.
+name: Channels
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release for the stable feed, e.g. v0.1.5"
+        required: true
+        type: string
+
+# Each job asks for what it needs; nothing by default.
+permissions: {}
+
+concurrency:
+  group: channels
+  cancel-in-progress: false
+
+jobs:
+  # Compiled in a job without the key or write access; the next one runs it.
+  signer:
+    name: Build the feed signer
+    # Releases only; nightlies point the nightly feed themselves.
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+      - name: Build the signer
+        run: bash .github/scripts/sign-feed.sh build .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: work-feed-signer
+          path: target/release/nectarlink-feed-signature
+          if-no-files-found: error
+          retention-days: 1
+
+  stable:
+    name: Point the stable feed at the release
+    needs: signer
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Holds FEED_SIGNING_KEY, for main and release tags only.
+    environment: feed-signing
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    permissions:
+      contents: write  # the feed
+      attestations: read  # the sums' build provenance
+    steps:
+      # With the tags, for the release's name as it was when it was tagged.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Check the tag
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$TAG isn't a release tag"
+            exit 1
+          fi
+      - name: Check the sums came from the release workflow
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt --output SHA256SUMS.txt
+          gh attestation verify SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "refs/tags/$TAG"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: work-feed-signer
+          path: target/release
+      - name: Write the stable feed
+        run: |
+          set -euo pipefail
+          # The release's name ([workspace.metadata.release] in the tag's Cargo.toml), as in its
+          # title. It's optional, so a release without one has an empty name here too.
+          name=$(git show "refs/tags/$TAG:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"].get("metadata", {}).get("release", {}).get("name", ""))')
+          python3 .github/scripts/write-feed.py --sums SHA256SUMS.txt stable "$TAG" "$name" stable.json
+      - name: Sign the stable feed
+        env:
+          FEED_SIGNING_KEY: ${{ secrets.FEED_SIGNING_KEY }}
+        run: bash .github/scripts/sign-feed.sh seal . stable.json stable.sig.json
+      - name: Publish the stable feed
+        run: bash .github/scripts/publish-feed.sh stable stable.json stable.sig.json
+      - name: Tell Discord
+        # Once, when it's published; pointing the feed again posts nothing.
+        if: github.event_name == 'release'
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          DISCORD_ROLE_ID: ${{ vars.DISCORD_RELEASE_ROLE_ID }}
+          TITLE: ${{ github.event.release.name }}
+          LINK: ${{ github.event.release.html_url }}
+          NOTES: ${{ github.event.release.body }}
+        run: |
+          printf '%s\n' "$NOTES" | python3 .github/scripts/discord-post.py "${TITLE:-NectarLink $TAG}" "$LINK"

@@ -1,0 +1,1203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import QtQuick
+import QtTest
+import app.nectarlink
+
+// The Shelf as clipboard history (#1169): pinned then recent clips, type filters and
+// search, pin reordering (#1168), a send bound to the device picked when it was queued,
+// Clear recent keeping pins, and closing on a click outside unless it's pinned open (#1239),
+// also when it opened without focus over a full-screen app or Windows refused it focus,
+// and staying open for a file dragged in from another app (#1324).
+Item {
+    id: root
+    width: 400
+    height: 300
+
+    function clip(id, text, extra) {
+        return Object.assign({
+            id: id, kind: "text", text: text, imageDataUrl: "", deviceName: "Pixel",
+            incoming: true, timestamp: 1765000000, pinned: false
+        }, extra || {})
+    }
+
+    function shelfItems(deviceId) {
+        return {
+            hasDevice: true,
+            deviceId: deviceId,
+            deviceName: deviceId === "d1" ? "Pixel" : "Laptop",
+            deviceIsPc: deviceId !== "d1",
+            devices: [
+                { id: "d1", name: "Pixel", online: false },
+                { id: "d2", name: "Laptop", online: true }
+            ],
+            latestPhoto: null,
+            latestScreenshot: null,
+            currentClip: null,
+            recentFiles: []
+        }
+    }
+
+    function calls(name) {
+        return ClipboardOverlays.shelfCalls.filter(call => call.name === name)
+    }
+
+    function buttons(item, text) {
+        return findAll(item, it => it.visible && it.text === text && typeof it.clicked === "function")
+    }
+
+    function findAll(item, predicate, out) {
+        const list = out || []
+        if (!item)
+            return list
+        if (predicate(item))
+            list.push(item)
+        const kids = item.children || []
+        for (let i = 0; i < kids.length; i++)
+            findAll(kids[i], predicate, list)
+        return list
+    }
+
+    // An item by its objectName, also one a Repeater made: findChild walks
+    // the QObject tree, which doesn't hold a Repeater's delegates.
+    function named(item, name) {
+        return findAll(item.contentItem || item, it => it.objectName === name)[0] || null
+    }
+
+    Window {
+        id: other
+        width: 80
+        height: 60
+        visible: true
+    }
+
+    Loader {
+        id: loader
+        active: false
+        sourceComponent: ShelfWindow { transientParent: null }
+    }
+
+    TestCase {
+        name: "ShelfWindow"
+        when: windowShown
+
+        property var shelf: loader.item
+
+        function init() {
+            ClipboardOverlays.shelfCalls = []
+            ClipboardOverlays.applyClipboardHistoryPolicy(false, 50, 604800)
+            ClipboardOverlays.shelfCopySucceeds = true
+            ClipboardOverlays.shelfPasteOutcome = "pasted"
+            Preferences.shelfControls = "{}"
+            Preferences.shelfGeometry = "null"
+            ShelfItems.setShelf(root.shelfItems("d1"))
+            ClipboardHistory.setClips([
+                root.clip("p1", "first pin", { pinned: true }),
+                root.clip("p2", "second pin", { pinned: true }),
+                root.clip("p3", "third pin", { pinned: true }),
+                root.clip("r1", "a plain note"),
+                root.clip("r2", "https://example.com/page"),
+                root.clip("r3", "", { kind: "image" })
+            ])
+            loader.active = true
+            tryVerify(() => loader.item && loader.item.visible)
+            // It asks for focus as it opens.
+            tryVerify(() => loader.item.wasActive)
+            shelf.keepOpen = true
+        }
+
+        function cleanup() {
+            loader.active = false
+            ClipboardOverlays.shelfNoActivate = false
+            ClipboardOverlays.pointerHeld = false
+            Preferences.theme = "bloom"
+            Preferences.colorMode = "light"
+            Preferences.seed = ""
+        }
+
+        // Two quick taps on an item, so its TapHandler sees a double tap. Not
+        // mouseDoubleClickSequence: QtTest moves its mouse clock on by 500 ms
+        // after every release, past the double-click interval, so a TapHandler
+        // never counts a second mouse tap (it ignores the synthetic DblClick).
+        // Touch events carry real timestamps.
+        function doubleTap(item) {
+            for (let i = 0; i < 2; i++) {
+                touchEvent(item).press(0, item, item.width / 2, item.height / 2).commit()
+                touchEvent(item).release(0, item, item.width / 2, item.height / 2).commit()
+            }
+        }
+
+        function lastWatch() {
+            const list = root.calls("watchOutside")
+            return list.length > 0 ? list[list.length - 1].args[0] : undefined
+        }
+
+        // Puts focus on the other window without the Shelf closing for it.
+        function leaveShelfUnfocused() {
+            shelf.keepOpen = true
+            other.requestActivate()
+            tryVerify(() => other.active && !shelf.active)
+        }
+
+        function rowIds() {
+            return shelf.historyRows.map(row => row.clip ? row.clip.id : "#" + row.heading)
+        }
+
+        function test_pinned_then_recent() {
+            compare(rowIds(), ["#Pinned", "p1", "p2", "p3", "#Recent", "r1", "r2", "r3"])
+            verify(shelf.canReorder)
+        }
+
+        // A clip says where it came from, or where this PC sent it (#1280).
+        function test_a_clip_says_where_it_came_from() {
+            compare(shelf.clipSource(root.clip("a", "x")), "From Pixel")
+            compare(shelf.clipSource(root.clip("b", "x", { incoming: false, deviceName: "Pixel, Laptop" })),
+                    "Sent to Pixel, Laptop")
+            compare(shelf.clipSource(root.clip("c", "x", { incoming: false, deviceName: "" })), "From this PC")
+            compare(shelf.clipSource(root.clip("d", "x", { deviceName: "" })), "From phone")
+            // What's on the clipboard now, shown while history is empty.
+            compare(shelf.clipSource(root.clip("", "x", { incoming: undefined, deviceName: "This PC" })), "")
+            const details = root.findAll(shelf.contentItem, item => item.visible && typeof item.text === "string"
+                                         && item.text.indexOf("From Pixel") === 0)
+            verify(details.length > 0, "the row shows it")
+        }
+
+        function test_type_filters() {
+            shelf.filter = "links"
+            compare(rowIds(), ["#Recent", "r2"])
+            verify(!shelf.canReorder)
+            shelf.filter = "images"
+            compare(rowIds(), ["#Recent", "r3"])
+            verify(!shelf.canReorder)
+            shelf.filter = "text"
+            compare(rowIds(), ["#Pinned", "p1", "p2", "p3", "#Recent", "r1"])
+            verify(shelf.canReorder)
+            shelf.filter = "files"
+            compare(shelf.historyRows.length, 0)
+            verify(!shelf.canReorder)
+        }
+
+        function test_search_matches_text_and_hides_reordering() {
+            const field = root.findAll(shelf.contentItem, item => item.objectName === "shelfSearch")[0]
+            verify(field)
+            field.text = "  SECOND "
+            compare(rowIds(), ["#Pinned", "p2"])
+            verify(!shelf.canReorder)
+            field.text = "nothing like this"
+            compare(shelf.historyRows.length, 0)
+            field.text = ""
+            verify(shelf.canReorder)
+        }
+
+        function test_move_up_and_down_name_the_right_neighbour() {
+            shelf.moveClip("p1", 1)
+            shelf.moveClip("p3", -1)
+            shelf.moveClip("p2", 1)
+            shelf.moveClip("p1", -1)
+            shelf.moveClip("p3", 1)
+            shelf.moveClip("r1", -1)
+            compare(root.calls("movePinned").map(call => call.args), [
+                ["p1", "p3"],
+                ["p3", "p2"],
+                ["p2", ""]
+            ])
+        }
+
+        function test_queued_send_keeps_the_device_it_was_queued_for() {
+            shelf.queueSendToPhone([], "hello", "")
+            verify(shelf.undoPending)
+            // Picking another device during the Undo doesn't move the send.
+            ShelfItems.setShelf(root.shelfItems("d2"))
+            shelf.commitPendingSend()
+            compare(root.calls("dropToShelf").map(call => call.args[0]), ["d1"])
+            verify(!shelf.sentToOnlineDevice)
+            compare(shelf.sendDeviceName, "Pixel")
+        }
+
+        function test_saved_clip_send_and_undo() {
+            shelf.queueSendToPhone([], "", "the copied image", "r3")
+            shelf.cancelPendingSend()
+            verify(shelf.undoCancelled)
+            shelf.queueSendToPhone([], "", "the copied image", "r3")
+            shelf.commitPendingSend()
+            compare(root.calls("sendClipboardHistory").map(call => call.args), [["d1", "r3"]])
+            compare(root.calls("dropToShelf").length, 0)
+        }
+
+        function test_closing_sends_what_is_waiting() {
+            shelf.queueSendToPhone([], "on the way out", "")
+            shelf.dismiss()
+            compare(root.calls("dropToShelf").length, 1)
+            compare(root.calls("closeShelf").length, 1)
+        }
+
+        function test_clear_history_only_confirms_full_clear() {
+            const button = root.buttons(shelf.contentItem, "Clear history")[0]
+            verify(button)
+            button.clicked()
+            const menu = findChild(shelf, "shelfClearMenu")
+            verify(menu.opened)
+            menu.chosen("15")
+            compare(root.calls("clearRange")[0].args, [15])
+            menu.close()
+            button.clicked()
+            menu.chosen("all")
+            menu.close()
+            compare(root.calls("clearAll").length, 0)
+            compare(root.calls("clearUnpinned").length, 0)
+            const confirm = root.buttons(shelf.contentItem, "Clear all history")
+            compare(confirm.length, 1)
+            confirm[0].clicked()
+            // Pinned clips stay unless asked (#1303).
+            compare(root.calls("clearUnpinned").length, 1)
+            compare(root.calls("clearAll").length, 0)
+        }
+
+        function test_clear_all_removes_pins_only_when_ticked() {
+            const button = root.buttons(shelf.contentItem, "Clear history")[0]
+            const menu = findChild(shelf, "shelfClearMenu")
+            const removePinned = findChild(shelf, "shelfClearRemovePinned")
+            verify(removePinned)
+            button.clicked()
+            menu.chosen("all")
+            menu.close()
+            verify(!removePinned.selected, "off by default")
+            removePinned.clicked()
+            verify(removePinned.selected)
+            root.buttons(shelf.contentItem, "Clear all history")[0].clicked()
+            compare(root.calls("clearAll").length, 1)
+            compare(root.calls("clearUnpinned").length, 0)
+            // It's off again the next time it asks.
+            button.clicked()
+            menu.chosen("all")
+            menu.close()
+            verify(!removePinned.selected)
+        }
+
+        function test_incognito_toggle_indicates_when_recording_paused() {
+            const button = findChild(shelf, "shelfIncognito")
+            const notice = findChild(shelf, "shelfIncognitoNotice")
+            const menu = findChild(shelf, "shelfIncognitoMenu")
+            verify(!notice.visible)
+            // Turning it on asks for how long (#1611).
+            button.clicked()
+            verify(menu.opened)
+            compare(menu.entries.map(e => e.key), ["15", "60", "0"])
+            menu.chosen("0")
+            menu.close()
+            verify(notice.visible)
+            verify(JSON.parse(ClipboardOverlays.clipboardHistoryPolicy).incognito)
+            compare(findChild(notice, "shelfIncognitoNoticeText").text, "Incognito is on. New clips aren't saved.")
+            // Turning it off doesn't ask.
+            button.clicked()
+            verify(!menu.opened)
+            verify(!notice.visible)
+        }
+
+        // Timed incognito says how long it has left, and ends by itself (#1611).
+        function test_timed_incognito_shows_the_time_left() {
+            const button = findChild(shelf, "shelfIncognito")
+            const notice = findChild(shelf, "shelfIncognitoNotice")
+            const menu = findChild(shelf, "shelfIncognitoMenu")
+            // The clock's last tick is seconds old when incognito starts.
+            shelf.incognitoNow = Date.now() - 9000
+            button.clicked()
+            menu.chosen("60")
+            menu.close()
+            compare(ClipboardOverlays.incognitoStarts[ClipboardOverlays.incognitoStarts.length - 1], 60)
+            verify(notice.visible)
+            compare(findChild(notice, "shelfIncognitoNoticeText").text, "Incognito ends in 60 min. New clips aren't saved.")
+            shelf.incognitoNow = Date.now() + 59.5 * 60000
+            compare(findChild(notice, "shelfIncognitoNoticeText").text, "Incognito ends in 1 min. New clips aren't saved.")
+            // The app ends it when the time comes.
+            ClipboardOverlays.clipboardHistoryPolicy = JSON.stringify({ incognito: false, items: 50, seconds: 604800, until: 0 })
+            verify(!notice.visible)
+            shelf.incognitoNow = Date.now()
+        }
+
+        function test_geometry_is_clamped_to_current_work_area() {
+            compare(shelf.clampGeometry([9000, -9000, 1000, 120], [100, 50, 700, 550]),
+                    [100, 50, 700, 420])
+            if (shelf.compositorPlacesWindow)
+                return
+            Preferences.shelfGeometry = "[200,100,540,700]"
+            shelf.restoreGeometry()
+            compare([shelf.x, shelf.y, shelf.width, shelf.height], [200, 100, 540, 700])
+        }
+
+        function test_close_after_copy_requires_success_and_unpinned_shelf() {
+            Preferences.shelfControls = '{"closeOnCopy":true}'
+            shelf.copyHistoryClip("r1")
+            compare(root.calls("closeShelf").length, 0)
+
+            shelf.keepOpen = false
+            ClipboardOverlays.shelfCopySucceeds = false
+            shelf.copyHistoryClip("r1")
+            compare(root.calls("closeShelf").length, 0)
+
+            ClipboardOverlays.shelfCopySucceeds = true
+            shelf.copyHistoryClip("r1")
+            compare(root.calls("closeShelf").length, 1)
+        }
+
+        function test_edge_opened_shelf_respects_pin() {
+            shelf.edgeZone = Qt.rect(1916, 380, 4, 200)
+            // Opened by hover, it never took focus.
+            shelf.wasActive = false
+            verify(!shelf.edgeCanDismiss)
+            shelf.keepOpen = false
+            verify(shelf.edgeCanDismiss)
+            // Clicked into to type: the pointer leaving no longer closes it.
+            shelf.wasActive = true
+            verify(!shelf.edgeCanDismiss)
+        }
+
+        function test_click_outside_closes_unless_pinned_open() {
+            shelf.requestActivate()
+            tryVerify(() => shelf.active)
+            other.requestActivate()
+            tryVerify(() => other.active)
+            wait(50)
+            compare(root.calls("closeShelf").length, 0)
+
+            shelf.keepOpen = false
+            shelf.requestActivate()
+            tryVerify(() => shelf.active)
+            other.requestActivate()
+            tryVerify(() => root.calls("closeShelf").length === 1)
+        }
+
+        function test_opening_the_shelf_puts_typing_in_search() {
+            const field = root.findAll(shelf.contentItem, item => item.objectName === "shelfSearch")[0]
+            tryVerify(() => field.activeFocus)
+        }
+
+        function test_opens_without_focus_over_a_full_screen_app() {
+            loader.active = false
+            ClipboardOverlays.shelfCalls = []
+            ClipboardOverlays.shelfNoActivate = true
+            loader.active = true
+            tryVerify(() => loader.item && loader.item.visible)
+            verify(shelf.noActivate)
+            verify(shelf.flags & Qt.WindowDoesNotAcceptFocus)
+            leaveShelfUnfocused()
+            wait(50)
+            verify(lastWatch() !== true)
+
+            // Not pinned open: a click outside it closes it.
+            shelf.keepOpen = false
+            tryVerify(() => lastWatch() === true)
+            shelf.keepOpen = true
+            tryVerify(() => lastWatch() === false)
+            shelf.keepOpen = false
+            tryVerify(() => lastWatch() === true)
+
+            // A press in search takes focus, so losing it closes the Shelf again.
+            const focusArea = root.findAll(shelf.contentItem, item => item.objectName === "shelfSearchFocus")[0]
+            verify(focusArea && focusArea.enabled)
+            shelf.promote()
+            verify(!shelf.noActivate)
+            verify(!(shelf.flags & Qt.WindowDoesNotAcceptFocus))
+            verify(!focusArea.enabled)
+            tryVerify(() => lastWatch() === false)
+            compare(root.calls("closeShelf").length, 0)
+        }
+
+        function test_refused_focus_falls_back_to_watching_clicks() {
+            // It had focus once: losing it closes the Shelf, nothing to watch.
+            leaveShelfUnfocused()
+            shelf.checkActivation()
+            verify(!shelf.focusRefused)
+
+            // Windows never gave it focus.
+            shelf.wasActive = false
+            shelf.checkActivation()
+            verify(shelf.focusRefused)
+            wait(50)
+            verify(lastWatch() !== true)
+            shelf.keepOpen = false
+            tryVerify(() => lastWatch() === true)
+            compare(root.calls("closeShelf").length, 0)
+
+            // Focus arrives after all: the watch stops, and click-away works as usual.
+            shelf.requestActivate()
+            tryVerify(() => shelf.active)
+            tryVerify(() => lastWatch() === false)
+            other.requestActivate()
+            tryVerify(() => root.calls("closeShelf").length === 1)
+        }
+
+        function test_focused_shelf_never_watches() {
+            shelf.keepOpen = false
+            shelf.requestActivate()
+            tryVerify(() => shelf.active)
+            shelf.checkActivation()
+            verify(!shelf.focusRefused)
+            verify(!shelf.watchOutside)
+            wait(50)
+            compare(root.calls("watchOutside").length, 0)
+        }
+
+        // Dragging a file in from Explorer starts with a press there, which takes
+        // focus from the Shelf. It waits for that press to let go: a drop on it
+        // keeps it open, a press that ends anywhere else closes it (#1324).
+        function test_a_press_away_waits_to_see_where_it_lets_go() {
+            shelf.keepOpen = false
+            shelf.requestActivate()
+            tryVerify(() => shelf.active)
+            ClipboardOverlays.pointerHeld = true
+            other.requestActivate()
+            tryVerify(() => shelf.heldAway)
+            wait(150)
+            compare(root.calls("closeShelf").length, 0)
+            verify(!shelf.watchOutside)
+
+            shelf.acceptDrop(["file:///C:/Users/me/photo.jpg"], "")
+            ClipboardOverlays.pointerHeld = false
+            tryVerify(() => !shelf.heldAway)
+            wait(100)
+            compare(root.calls("closeShelf").length, 0)
+            verify(shelf.undoPending, "the drop is on its way, with Undo")
+            // Open without focus now, so a click outside it closes it.
+            tryVerify(() => lastWatch() === true)
+            ClipboardOverlays.shelfPressedAway()
+            tryVerify(() => root.calls("closeShelf").length === 1)
+        }
+
+        function test_a_press_away_that_drops_nothing_closes_on_release() {
+            shelf.keepOpen = false
+            shelf.requestActivate()
+            tryVerify(() => shelf.active)
+            ClipboardOverlays.pointerHeld = true
+            other.requestActivate()
+            tryVerify(() => shelf.heldAway)
+            wait(100)
+            compare(root.calls("closeShelf").length, 0)
+            ClipboardOverlays.pointerHeld = false
+            tryVerify(() => root.calls("closeShelf").length === 1)
+        }
+
+        // Without focus (over a full-screen app) a press outside comes from the
+        // mouse watch, and waits the same way.
+        function test_a_watched_press_outside_waits_for_release_too() {
+            loader.active = false
+            ClipboardOverlays.shelfCalls = []
+            ClipboardOverlays.shelfNoActivate = true
+            loader.active = true
+            tryVerify(() => loader.item && loader.item.visible)
+            leaveShelfUnfocused()
+            shelf.keepOpen = false
+            tryVerify(() => lastWatch() === true)
+
+            ClipboardOverlays.pointerHeld = true
+            ClipboardOverlays.shelfPressedAway()
+            verify(shelf.heldAway)
+            tryVerify(() => lastWatch() === false)
+            wait(100)
+            compare(root.calls("closeShelf").length, 0)
+            ClipboardOverlays.pointerHeld = false
+            tryVerify(() => root.calls("closeShelf").length === 1)
+        }
+
+        // Turning off the device label hides it under clips while keeping the time (#1280).
+        function test_device_label_setting_hides_device_but_keeps_time() {
+            const expectedTime = new Date(1765000000 * 1000).toLocaleString(Qt.locale(), Locale.ShortFormat)
+            verify(shelf.showClipDevice, "shown by default")
+            let details = root.findAll(shelf.contentItem, item => item.objectName === "shelfClipDetails" && item.visible)
+            compare(details.length, 6)
+            verify(details.every(item => item.text.indexOf("From Pixel") === 0 && item.text.indexOf(expectedTime) >= 0))
+
+            Preferences.shelfControls = '{"showClipDevice":false}'
+            verify(!shelf.showClipDevice)
+            details = root.findAll(shelf.contentItem, item => item.objectName === "shelfClipDetails" && item.visible)
+            compare(details.length, 6, "timestamp keeps every row visible")
+            for (let i = 0; i < details.length; i++)
+                compare(details[i].text, expectedTime)
+
+            const field = root.findAll(shelf.contentItem, item => item.objectName === "shelfSearch")[0]
+            field.text = "Pixel"
+            compare(shelf.historyRows.length, 0, "hidden device names don't match search")
+            Preferences.shelfControls = '{"showClipDevice":true}'
+            verify(shelf.historyRows.length > 0)
+            field.text = ""
+        }
+
+        // The configured delay maps to milliseconds; 0 (default) closes immediately (#1344).
+        function test_auto_close_delay_reads_configured_seconds() {
+            compare(shelf.autoCloseMs, 0)
+            const offered = [0, 5, 15, 30, 60, 300, 900]
+            for (let i = 0; i < offered.length; i++) {
+                Preferences.shelfControls = JSON.stringify({ autoCloseSeconds: offered[i] })
+                compare(shelf.autoCloseMs, offered[i] * 1000)
+            }
+        }
+
+        // During the auto-close delay the Shelf stays open and usable; coming back cancels it (#1344).
+        function test_auto_close_delay_waits_and_cancels_when_returning() {
+            shelf.keepOpen = false
+            shelf.autoCloseMs = 150
+            shelf.requestActivate()
+            tryVerify(() => shelf.active)
+
+            other.requestActivate()
+            tryVerify(() => other.active && !shelf.active)
+            tryVerify(() => shelf.autoClosePending)
+            compare(root.calls("closeShelf").length, 0, "stays open during the delay")
+
+            // Returning focus cancels the countdown.
+            shelf.requestActivate()
+            tryVerify(() => shelf.active)
+            verify(!shelf.autoClosePending)
+            wait(220)
+            compare(root.calls("closeShelf").length, 0)
+
+            // Leaving again restarts it and closes once it runs out.
+            other.requestActivate()
+            tryVerify(() => other.active && !shelf.active)
+            tryVerify(() => shelf.autoClosePending)
+            tryVerify(() => root.calls("closeShelf").length === 1, 1000)
+        }
+
+        function test_focus_lost_during_native_drag_closes_after_drag() {
+            shelf.keepOpen = false
+            shelf.nativeDragActive = true
+            other.requestActivate()
+            tryVerify(() => other.active && !shelf.active)
+            compare(root.calls("closeShelf").length, 0)
+            shelf.nativeDragActive = false
+            tryVerify(() => root.calls("closeShelf").length === 1)
+        }
+
+        function test_cancelled_hover_drag_keeps_the_close_delay() {
+            const drag = Qt.createQmlObject('import QtQuick; Item { x: 30; y: 30; width: 5; height: 5 }',
+                                           shelf.contentItem)
+            shelf.keepOpen = false
+            shelf.autoCloseMs = 150
+            other.requestActivate()
+            tryVerify(() => shelf.autoClosePending)
+            drag.Drag.active = true
+            tryVerify(() => drag.Drag.target !== null)
+            wait(210)
+            verify(shelf.autoClosePending)
+            drag.Drag.cancel()
+            tryVerify(() => root.calls("closeShelf").length === 1, 1000)
+        }
+
+        // A pinned Shelf ignores the auto-close delay, and pinning during a countdown cancels it (#1344).
+        function test_pinned_shelf_ignores_auto_close_delay() {
+            shelf.keepOpen = true
+            shelf.autoCloseMs = 100
+            shelf.requestActivate()
+            tryVerify(() => shelf.active)
+            other.requestActivate()
+            tryVerify(() => other.active && !shelf.active)
+            wait(180)
+            verify(!shelf.autoClosePending)
+            compare(root.calls("closeShelf").length, 0)
+
+            shelf.keepOpen = false
+            shelf.requestActivate()
+            tryVerify(() => shelf.active)
+            other.requestActivate()
+            tryVerify(() => shelf.autoClosePending)
+            shelf.keepOpen = true
+            verify(!shelf.autoClosePending)
+            wait(180)
+            compare(root.calls("closeShelf").length, 0)
+        }
+
+        // Esc and the Close button still close the Shelf at once even with a long delay (#1344).
+        function test_close_button_and_esc_close_immediately_during_delay() {
+            shelf.keepOpen = false
+            Preferences.shelfControls = '{"autoCloseSeconds":900}'
+            compare(shelf.autoCloseMs, 900000)
+            const closeBtn = findChild(shelf, "shelfClose")
+            verify(closeBtn)
+            closeBtn.clicked()
+            compare(root.calls("closeShelf").length, 1)
+
+            loader.active = false
+            ClipboardOverlays.shelfCalls = []
+            loader.active = true
+            tryVerify(() => loader.item && loader.item.visible)
+            shelf.keepOpen = false
+            compare(shelf.autoCloseMs, 900000)
+            const cancel = findChild(shelf, "shelfCancelShortcut")
+            verify(cancel && cancel.enabled)
+            cancel.activated()
+            compare(root.calls("closeShelf").length, 1)
+        }
+
+        // Over a full-screen app (noActivate), clicking outside starts the delay without
+        // restarting it on later outside clicks; interacting cancels it and resumes watching (#1344).
+        function test_no_activate_shelf_uses_auto_close_delay() {
+            loader.active = false
+            ClipboardOverlays.shelfCalls = []
+            ClipboardOverlays.shelfNoActivate = true
+            loader.active = true
+            tryVerify(() => loader.item && loader.item.visible)
+            leaveShelfUnfocused()
+            shelf.autoCloseMs = 150
+            shelf.keepOpen = false
+            tryVerify(() => lastWatch() === true)
+
+            ClipboardOverlays.shelfPressedAway()
+            verify(shelf.autoClosePending)
+            tryVerify(() => lastWatch() === false, 500, "stops watching outside clicks during countdown")
+            compare(root.calls("closeShelf").length, 0)
+
+            // Using the Shelf cancels the countdown and resumes watching.
+            shelf.copyHistoryClip("r1")
+            verify(!shelf.autoClosePending)
+            tryVerify(() => lastWatch() === true)
+            wait(220)
+            compare(root.calls("closeShelf").length, 0)
+
+            // A later click outside runs the delay to completion.
+            ClipboardOverlays.shelfPressedAway()
+            verify(shelf.autoClosePending)
+            tryVerify(() => root.calls("closeShelf").length === 1, 1000)
+        }
+
+        // External drags unwind pointer delivery via Qt.callLater before running the nested OS
+        // drag loop, refuse re-entrant drags, and skip starting if the Shelf closes first (#1354).
+        function test_native_drag_defers_past_pointer_delivery() {
+            shelf.nativeDrag("clip", "r1", "a plain note")
+            verify(shelf.nativeDragActive, "marks drag active before unwinding")
+            compare(root.calls("startShelfDrag").length, 0, "does not enter OS drag synchronously")
+
+            // A second drag queued while the first is pending is ignored.
+            shelf.nativeDrag("clip", "r2", "https://example.com/page")
+            tryVerify(() => root.calls("startShelfDrag").length === 1, 1000)
+            compare(root.calls("startShelfDrag")[0].args, ["clip", "r1", "a plain note"])
+            verify(!shelf.nativeDragActive, "clears active flag after drag ends")
+
+            // Closing before the deferred callback runs cancels the drag cleanly.
+            ClipboardOverlays.shelfCalls = []
+            shelf.nativeDrag("file", "/tmp/a.txt", "a.txt")
+            verify(shelf.nativeDragActive)
+            shelf.dismiss()
+            tryVerify(() => !shelf.nativeDragActive, 1000)
+            compare(root.calls("startShelfDrag").length, 0)
+        }
+
+        // Double-clicking a clip pastes into the active window by default (#1414),
+        // and falls back to copy-only when pasteOnDoubleClick is off (#1285).
+        function test_double_click_pastes_or_copies_clipboard_history_item() {
+            const pinnedRow = root.named(shelf, "shelfClipPreview_p1")
+            const textRow = root.named(shelf, "shelfClipPreview_r1")
+            verify(pinnedRow && textRow)
+            waitForRendering(textRow)
+
+            // Single click does not paste or copy.
+            mouseClick(pinnedRow)
+            compare(root.calls("pasteClip").length, 0)
+            compare(root.calls("copyClip").length, 0)
+
+            // Default (pasteOnDoubleClick on): double-click pastes a text clip; pinned Shelf stays open.
+            verify(shelf.pasteOnDoubleClick)
+            doubleTap(textRow)
+            compare(root.calls("pasteClip").map(call => call.args), [["r1"]])
+            compare(root.calls("closeShelf").length, 0)
+
+            // Filter to images and double-click an image clip.
+            shelf.filter = "images"
+            const imageRow = root.named(shelf, "shelfClipPreview_r3")
+            verify(imageRow)
+            waitForRendering(imageRow)
+            doubleTap(imageRow)
+            compare(root.calls("pasteClip").map(call => call.args), [["r1"], ["r3"]])
+
+            // Unpinned Shelf closes automatically after pasting, even with closeOnCopy off.
+            shelf.filter = "all"
+            const closeRow = root.named(shelf, "shelfClipPreview_p1")
+            verify(closeRow)
+            waitForRendering(closeRow)
+            shelf.keepOpen = false
+            doubleTap(closeRow)
+            compare(root.calls("closeShelf").length, 1)
+
+            // Copy-only fallback ("copied") respects closeOnCopy.
+            loader.active = false
+            ClipboardOverlays.shelfCalls = []
+            ClipboardOverlays.shelfPasteOutcome = "copied"
+            Preferences.shelfControls = '{"closeOnCopy":false}'
+            loader.active = true
+            tryVerify(() => loader.item && loader.item.visible)
+            shelf.keepOpen = false
+            shelf.pasteHistoryClip("r1")
+            compare(root.calls("pasteClip").map(call => call.args), [["r1"]])
+            compare(root.calls("closeShelf").length, 0)
+            Preferences.shelfControls = '{"closeOnCopy":true}'
+            shelf.pasteHistoryClip("r1")
+            compare(root.calls("closeShelf").length, 1)
+
+            // With pasteOnDoubleClick turned off, double-clicking copies only.
+            loader.active = false
+            ClipboardOverlays.shelfCalls = []
+            ClipboardOverlays.shelfPasteOutcome = "pasted"
+            Preferences.shelfControls = '{"pasteOnDoubleClick":false,"closeOnCopy":true}'
+            loader.active = true
+            tryVerify(() => loader.item && loader.item.visible)
+            shelf.keepOpen = false
+            const copyOnlyRow = root.named(shelf, "shelfClipPreview_p1")
+            verify(copyOnlyRow)
+            waitForRendering(copyOnlyRow)
+            doubleTap(copyOnlyRow)
+            compare(root.calls("pasteClip").length, 0)
+            compare(root.calls("copyClip").map(call => call.args), [["p1"]])
+            compare(root.calls("closeShelf").length, 1)
+
+            // With history empty, double-clicking the live clipboard item pastes (or copies when off).
+            loader.active = false
+            ClipboardOverlays.shelfCalls = []
+            Preferences.shelfControls = "{}"
+            ClipboardHistory.setClips([])
+            const live = root.shelfItems("d1")
+            live.currentClip = { id: "", kind: "text", text: "live clip", imageDataUrl: "", deviceName: "This PC" }
+            ShelfItems.setShelf(live)
+            loader.active = true
+            tryVerify(() => loader.item && loader.item.visible)
+            shelf.keepOpen = true
+            const liveRow = root.named(shelf, "shelfClipPreview_live")
+            verify(liveRow)
+            waitForRendering(liveRow)
+            doubleTap(liveRow)
+            compare(root.calls("pasteClip").map(call => call.args), [[""]])
+            Preferences.shelfControls = '{"pasteOnDoubleClick":false}'
+            // Wait past the double-click window so TapHandler counts a fresh double-tap, not taps 3-4.
+            wait(Qt.styleHints.mouseDoubleClickInterval + 50)
+            doubleTap(liveRow)
+            compare(root.calls("activateShelfItem").map(call => call.args), [["clip", "copy", ""]])
+        }
+
+        // The active filter pill has a clear selected look on every theme (#1296).
+        function test_active_filter_pill_shows_selected_state_across_themes() {
+            const allChip = root.named(shelf, "shelfFilterChip_all")
+            const textChip = root.named(shelf, "shelfFilterChip_text")
+            verify(allChip && textChip)
+
+            const cases = [
+                { theme: "bloom", mode: "light", seed: "honey" },
+                { theme: "bloom", mode: "dark", seed: "honey" },
+                { theme: "bloom", mode: "light", seed: "black" },
+                { theme: "bloom", mode: "dark", seed: "black" },
+                { theme: "hive", mode: "light", seed: "" },
+                { theme: "hive", mode: "dark", seed: "" },
+                { theme: "fluent", mode: "light", seed: "" },
+                { theme: "fluent", mode: "dark", seed: "" },
+                { theme: "graphite", mode: "light", seed: "" },
+                { theme: "graphite", mode: "dark", seed: "" },
+                { theme: "glass", mode: "dark", seed: "" }
+            ]
+            for (const c of cases) {
+                Preferences.theme = c.theme
+                Preferences.colorMode = c.mode
+                Preferences.seed = c.seed
+                shelf.filter = "all"
+                verify(allChip.selected && !textChip.selected)
+                verify(!Qt.colorEqual(allChip.color, textChip.color),
+                    c.theme + " " + c.mode + " " + c.seed + ": selected chip fill differs from unselected")
+                if (c.theme !== "glass") {
+                    verify(allChip.border.width > 0,
+                        c.theme + " " + c.mode + ": selected chip has a visible border")
+                }
+
+                // Clicking another filter pill moves the selected look to it.
+                textChip.clicked()
+                compare(shelf.filter, "text")
+                verify(textChip.selected && !allChip.selected)
+                verify(!Qt.colorEqual(textChip.color, allChip.color))
+            }
+        }
+
+        // Clip items use the pointing hand cursor; pinned drag handles use open hand
+        // on hover and closed hand while held or dragging (#1376).
+        function test_clip_and_reorder_handle_cursors() {
+            const clipPreview = root.named(shelf, "shelfClipPreview_r1")
+            const handle = root.named(shelf, "shelfReorderHandle_p1")
+            verify(clipPreview && handle)
+            waitForRendering(handle)
+
+            const clipHover = findChild(clipPreview, "shelfClipCursor_r1")
+            const handleHover = findChild(handle, "shelfReorderCursor_p1")
+            const dragOverlay = findChild(shelf, "shelfPinDragCursor")
+            verify(clipHover && handleHover && dragOverlay)
+
+            compare(clipHover.cursorShape, Qt.PointingHandCursor)
+            compare(handleHover.cursorShape, Qt.OpenHandCursor)
+            verify(!dragOverlay.parent.visible)
+
+            // Holding and dragging the handle switches the cursor to ClosedHandCursor.
+            mousePress(handle, handle.width / 2, handle.height / 2, Qt.LeftButton)
+            tryCompare(handleHover, "cursorShape", Qt.ClosedHandCursor)
+            mouseMove(handle, handle.width / 2, handle.height / 2 + 40)
+            tryVerify(() => dragOverlay.parent.visible)
+            compare(dragOverlay.cursorShape, Qt.ClosedHandCursor)
+            compare(clipHover.cursorShape, Qt.ClosedHandCursor)
+            mouseRelease(handle, handle.width / 2, handle.height / 2 + 40, Qt.LeftButton)
+
+            tryCompare(handleHover, "cursorShape", Qt.OpenHandCursor)
+            compare(clipHover.cursorShape, Qt.PointingHandCursor)
+            verify(!dragOverlay.parent.visible)
+        }
+
+        // Drag-reordering and Move up/down work in every filter (Text, Links, Images)
+        // and keep one consistent pinned order without disturbing hidden pins (#1393).
+        function test_reorder_pinned_items_in_filtered_views() {
+            ClipboardHistory.setClips([
+                root.clip("t1", "text one", { pinned: true }),
+                root.clip("l1", "https://one.example", { pinned: true }),
+                root.clip("i1", "", { kind: "image", pinned: true }),
+                root.clip("t2", "text two", { pinned: true }),
+                root.clip("l2", "https://two.example", { pinned: true }),
+                root.clip("t3", "text three", { pinned: true }),
+                root.clip("l3", "https://three.example", { pinned: true }),
+                root.clip("r1", "recent note")
+            ])
+
+            function applyMove(id, beforeId) {
+                const items = ClipboardHistory.items()
+                const from = items.findIndex(c => c.pinned && c.id === id)
+                if (from < 0)
+                    return
+                const moved = items.splice(from, 1)[0]
+                let to = beforeId
+                    ? items.findIndex(c => c.pinned && c.id === beforeId)
+                    : items.filter(c => c.pinned).length
+                if (to < 0)
+                    to = items.filter(c => c.pinned).length
+                items.splice(to, 0, moved)
+                ClipboardHistory.setClips(items)
+            }
+
+            // Images has only 1 pin -> cannot reorder; Text and Links have 3 -> can reorder.
+            shelf.filter = "images"
+            verify(!shelf.canReorder)
+            shelf.filter = "text"
+            verify(shelf.canReorder)
+            const t1Handle = root.named(shelf, "shelfReorderHandle_t1")
+            verify(t1Handle && t1Handle.visible)
+
+            // Dropping in the item's own visible slot is a no-op (does not move past hidden l1).
+            ClipboardOverlays.shelfCalls = []
+            shelf.movePinnedBeforeVisible("t1", "t2")
+            compare(root.calls("movePinned").length, 0)
+
+            // Moving t1 after the last visible text pin (t3) lands right before trailing hidden l3.
+            shelf.movePinnedBeforeVisible("t1", "")
+            compare(root.calls("movePinned").map(c => c.args), [["t1", "l3"]])
+            applyMove("t1", "l3")
+            compare(rowIds(), ["#Pinned", "t2", "t3", "t1", "#Recent", "r1"])
+
+            // Hidden Links keep their exact order, and All reflects the single canonical order.
+            shelf.filter = "links"
+            verify(shelf.canReorder)
+            compare(rowIds(), ["#Pinned", "l1", "l2", "l3"])
+            shelf.filter = "all"
+            compare(rowIds(), ["#Pinned", "l1", "i1", "t2", "l2", "t3", "t1", "l3", "#Recent", "r1"])
+
+            // Move up/down in Links steps over hidden pins in one move.
+            shelf.filter = "links"
+            ClipboardOverlays.shelfCalls = []
+            shelf.moveClip("l1", 1)
+            compare(root.calls("movePinned").map(c => c.args), [["l1", "l3"]])
+            applyMove("l1", "l3")
+            compare(rowIds(), ["#Pinned", "l2", "l1", "l3"])
+
+            // Dragging l3 above l2 in Links reorders via the drag handle and updates All.
+            const l3Handle = root.named(shelf, "shelfReorderHandle_l3")
+            verify(l3Handle && l3Handle.visible)
+            waitForRendering(l3Handle)
+            ClipboardOverlays.shelfCalls = []
+            mousePress(l3Handle, l3Handle.width / 2, l3Handle.height / 2, Qt.LeftButton)
+            mouseMove(l3Handle, l3Handle.width / 2, l3Handle.height / 2 - 20)
+            mouseMove(l3Handle, l3Handle.width / 2, l3Handle.height / 2 - 135)
+            mouseRelease(l3Handle, l3Handle.width / 2, l3Handle.height / 2 - 135, Qt.LeftButton)
+            compare(root.calls("movePinned").map(c => c.args), [["l3", "l2"]])
+            applyMove("l3", "l2")
+            compare(rowIds(), ["#Pinned", "l3", "l2", "l1"])
+            shelf.filter = "all"
+            compare(rowIds(), ["#Pinned", "i1", "t2", "l3", "l2", "t3", "t1", "l1", "#Recent", "r1"])
+        }
+
+        // The Pinned section collapses and expands by clicking its title or chevron,
+        // remembers its state across Shelf reopens, never expands on hover, and
+        // respects reduced motion (#1386).
+        function test_pinned_section_collapses_persists_and_ignores_hover() {
+            const header = root.named(shelf, "shelfPinnedHeader")
+            const title = root.named(shelf, "shelfPinnedTitle")
+            const chevron = root.named(shelf, "shelfPinnedChevron")
+            const body = root.named(shelf, "shelfPinnedBody")
+            verify(header && title && chevron && body)
+            waitForRendering(header)
+
+            verify(!shelf.pinnedCollapsed, "expanded by default")
+            verify(body.visible && body.height > 0)
+            compare(chevron.rotation, 0)
+            compare(rowIds(), ["#Pinned", "p1", "p2", "p3", "#Recent", "r1", "r2", "r3"])
+
+            // Clicking the title collapses Pinned and persists in shelfControls.
+            mouseClick(title)
+            verify(shelf.pinnedCollapsed)
+            verify(JSON.parse(Preferences.shelfControls).pinnedCollapsed === true)
+            verify(!body.visible && body.height === 0)
+            compare(chevron.rotation, -90)
+            compare(rowIds(), ["#Pinned", "#Recent", "r1", "r2", "r3"])
+
+            // Hovering over the collapsed header does NOT expand it.
+            mouseMove(header, header.width / 2, header.height / 2)
+            wait(80)
+            verify(shelf.pinnedCollapsed)
+            verify(!body.visible && body.height === 0)
+
+            // Reopening the Shelf restores the collapsed state.
+            loader.active = false
+            loader.active = true
+            tryVerify(() => loader.item && loader.item.visible)
+            shelf.keepOpen = true
+            const reopenedHeader = root.named(shelf, "shelfPinnedHeader")
+            const reopenedChevron = root.named(shelf, "shelfPinnedChevron")
+            const reopenedBody = root.named(shelf, "shelfPinnedBody")
+            verify(reopenedHeader && reopenedChevron && reopenedBody)
+            waitForRendering(reopenedHeader)
+            verify(shelf.pinnedCollapsed)
+            verify(!reopenedBody.visible && reopenedBody.height === 0)
+            compare(reopenedChevron.rotation, -90)
+
+            // Clicking the chevron expands Pinned again and saves the expanded state.
+            mouseClick(reopenedChevron)
+            verify(!shelf.pinnedCollapsed)
+            verify(JSON.parse(Preferences.shelfControls).pinnedCollapsed === false)
+            verify(reopenedBody.visible && reopenedBody.height > 0)
+            compare(reopenedChevron.rotation, 0)
+            compare(rowIds(), ["#Pinned", "p1", "p2", "p3", "#Recent", "r1", "r2", "r3"])
+
+            // Keyboard activation (Space / Left / Right) toggles cleanly too.
+            reopenedHeader.forceActiveFocus()
+            keyClick(Qt.Key_Left)
+            verify(shelf.pinnedCollapsed)
+            keyClick(Qt.Key_Right)
+            verify(!shelf.pinnedCollapsed)
+            keyClick(Qt.Key_Space)
+            verify(shelf.pinnedCollapsed)
+            keyClick(Qt.Key_Return)
+            verify(!shelf.pinnedCollapsed)
+        }
+
+        // Pinned Send button opens a device menu (online first, offline marked, excluding
+        // non-clip devices, plus All devices) and sends to one or all devices (#1297).
+        function test_pinned_send_button_opens_device_menu_and_sends() {
+            ShelfItems.setShelf({
+                hasDevice: true,
+                deviceId: "d1",
+                deviceName: "Pixel",
+                deviceIsPc: false,
+                devices: [
+                    { id: "d1", name: "Pixel", isPc: false, online: false, canClip: true },
+                    { id: "d2", name: "Laptop", isPc: true, online: true, canClip: true },
+                    { id: "d3", name: "Tablet", isPc: false, online: true, canClip: false }
+                ],
+                latestPhoto: null,
+                latestScreenshot: null,
+                currentClip: null,
+                recentFiles: []
+            })
+            compare(shelf.clipSendDevices.map(d => d.id), ["d2", "d1"], "online first, non-clip excluded")
+
+            const sendBtn = root.named(shelf, "shelfClipSend_r1")
+            verify(sendBtn && sendBtn.visible)
+            sendBtn.clicked()
+
+            const menu = findChild(shelf, "shelfSendClipMenu")
+            verify(menu && menu.opened)
+            compare(menu.entries.map(e => e.separator ? "---" : e.key), ["d2", "d1", "---", "__all__"])
+            compare(menu.entries[0].hint, "")
+            verify(menu.entries[1].hint.length > 0, "offline device is marked")
+
+            // Pick the offline device directly (independent of top-left picker).
+            menu.chosen("d1")
+            menu.close()
+            verify(shelf.undoPending)
+            shelf.commitPendingSend()
+            compare(root.calls("sendClipboardHistory").map(c => c.args), [["d1", "r1"]])
+            verify(!shelf.sentToOnlineDevice)
+
+            // Pick All devices: sends to every clip-capable device.
+            ClipboardOverlays.shelfCalls = []
+            sendBtn.clicked()
+            menu.chosen("__all__")
+            menu.close()
+            shelf.commitPendingSend()
+            compare(root.calls("sendClipboardHistory").map(c => c.args), [["d2", "r1"], ["d1", "r1"]])
+            verify(shelf.sentToMultipleDevices)
+            verify(shelf.sentAnyOfflineDevice)
+        }
+
+        // Dragging a clip shows one drop zone per clip-capable device plus All devices (#1297).
+        function test_clip_drag_shows_per_device_drop_zones() {
+            const zones = findChild(shelf, "shelfDeviceDropZones")
+            verify(zones && !zones.visible)
+
+            shelf.draggingClip = root.clip("r1", "a plain note")
+            verify(zones.visible)
+            const d1Zone = root.named(shelf, "shelfDropZone_d1")
+            const d2Zone = root.named(shelf, "shelfDropZone_d2")
+            const allZone = root.named(shelf, "shelfDropZone_all")
+            verify(d1Zone && d2Zone && allZone)
+
+            // Dropping onto Laptop (d2) sends directly to d2, not the top-left picker's d1.
+            zones.handleZoneDrop("d2", null)
+            shelf.draggingClip = null
+            verify(shelf.undoPending)
+            shelf.commitPendingSend()
+            compare(root.calls("sendClipboardHistory").map(c => c.args), [["d2", "r1"]])
+            verify(shelf.sentToOnlineDevice)
+
+            // Dropping onto All devices queues for every clip-capable device.
+            ClipboardOverlays.shelfCalls = []
+            shelf.draggingClip = root.clip("r2", "https://example.com/page")
+            zones.handleZoneDrop("__all__", null)
+            shelf.draggingClip = null
+            shelf.commitPendingSend()
+            compare(root.calls("sendClipboardHistory").map(c => c.args), [["d2", "r2"], ["d1", "r2"]])
+        }
+
+        // Updating clipboard history, changing filter, collapsing Pinned, or hiding the Shelf
+        // mid-drag must clear the pinned drag state and cursor overlay without reordering.
+        function test_pinned_drag_clears_when_history_or_filter_changes_mid_drag() {
+            const dragOverlay = findChild(shelf, "shelfPinDragCursor")
+            const historyList = findChild(shelf, "shelfHistoryList")
+            verify(dragOverlay && historyList)
+
+            // Case 1: new clipboard clip arrives from the phone while dragging p1.
+            const handle1 = root.named(shelf, "shelfReorderHandle_p1")
+            verify(handle1)
+            waitForRendering(handle1)
+            ClipboardOverlays.shelfCalls = []
+            mousePress(handle1, handle1.width / 2, handle1.height / 2, Qt.LeftButton)
+            mouseMove(handle1, handle1.width / 2, handle1.height / 2 + 40)
+            tryVerify(() => dragOverlay.parent.visible && historyList.draggingId === "p1")
+
+            const items = ClipboardHistory.items()
+            items.push(root.clip("r4", "incoming clip"))
+            ClipboardHistory.setClips(items)
+            tryVerify(() => !dragOverlay.parent.visible)
+            compare(historyList.draggingId, "")
+            compare(historyList.dropBeforeId, "")
+            mouseRelease(shelf.contentItem, 20, 20, Qt.LeftButton)
+            compare(root.calls("movePinned").length, 0)
+
+            // Case 2: switching filter mid-drag clears the drag state without reordering.
+            const handle2 = root.named(shelf, "shelfReorderHandle_p1")
+            verify(handle2)
+            waitForRendering(handle2)
+            ClipboardOverlays.shelfCalls = []
+            mousePress(handle2, handle2.width / 2, handle2.height / 2, Qt.LeftButton)
+            mouseMove(handle2, handle2.width / 2, handle2.height / 2 + 40)
+            tryVerify(() => dragOverlay.parent.visible && historyList.draggingId === "p1")
+
+            shelf.filter = "files"
+            tryVerify(() => !dragOverlay.parent.visible)
+            compare(historyList.draggingId, "")
+            compare(historyList.dropBeforeId, "")
+            mouseRelease(shelf.contentItem, 20, 20, Qt.LeftButton)
+            compare(root.calls("movePinned").length, 0)
+
+            // Case 3: collapsing Pinned mid-drag disables the drag handler and clears state.
+            shelf.filter = "all"
+            const handle3 = root.named(shelf, "shelfReorderHandle_p1")
+            verify(handle3)
+            waitForRendering(handle3)
+            ClipboardOverlays.shelfCalls = []
+            mousePress(handle3, handle3.width / 2, handle3.height / 2, Qt.LeftButton)
+            mouseMove(handle3, handle3.width / 2, handle3.height / 2 + 40)
+            tryVerify(() => dragOverlay.parent.visible && historyList.draggingId === "p1")
+
+            shelf.setPinnedCollapsed(true)
+            tryVerify(() => !dragOverlay.parent.visible)
+            compare(historyList.draggingId, "")
+            compare(historyList.dropBeforeId, "")
+            mouseRelease(shelf.contentItem, 20, 20, Qt.LeftButton)
+            compare(root.calls("movePinned").length, 0)
+
+            // Case 4: hiding the Shelf mid-drag clears state without committing a reorder.
+            shelf.setPinnedCollapsed(false)
+            const handle4 = root.named(shelf, "shelfReorderHandle_p1")
+            verify(handle4)
+            waitForRendering(handle4)
+            ClipboardOverlays.shelfCalls = []
+            mousePress(handle4, handle4.width / 2, handle4.height / 2, Qt.LeftButton)
+            mouseMove(handle4, handle4.width / 2, handle4.height / 2 + 40)
+            tryVerify(() => dragOverlay.parent.visible && historyList.draggingId === "p1")
+
+            shelf.visible = false
+            tryVerify(() => !dragOverlay.parent.visible)
+            compare(historyList.draggingId, "")
+            compare(historyList.dropBeforeId, "")
+            mouseRelease(shelf.contentItem, 20, 20, Qt.LeftButton)
+            compare(root.calls("movePinned").length, 0)
+        }
+
+        // Rebuilding or hiding per-device drop zones mid-drag must clear
+        // deviceDropHover so the zones, banners, and auto-close don't get stuck.
+        function test_device_drop_hover_clears_when_zones_rebuild_or_hide() {
+            const zones = findChild(shelf, "shelfDeviceDropZones")
+            verify(zones)
+
+            shelf.draggingClip = root.clip("r1", "a plain note")
+            tryVerify(() => zones.visible && root.named(shelf, "shelfDropZone_d1") !== null)
+            const d1Zone = root.named(shelf, "shelfDropZone_d1")
+            waitForRendering(d1Zone)
+            const pt = d1Zone.mapToItem(shelf.contentItem, d1Zone.width / 2, d1Zone.height / 2)
+            const drag = Qt.createQmlObject(
+                'import QtQuick; Item { x: ' + pt.x + '; y: ' + pt.y + '; width: 5; height: 5 }',
+                shelf.contentItem)
+            try {
+                // Case 1: the devices change mid-hover, rebuilding the zone Repeater.
+                drag.Drag.active = true
+                tryVerify(() => shelf.deviceDropHover)
+                const nextData = ShelfItems.shelf()
+                nextData.devices[0].online = !nextData.devices[0].online
+                ShelfItems.setShelf(nextData)
+                tryVerify(() => !shelf.deviceDropHover)
+                drag.Drag.cancel()
+                shelf.draggingClip = null
+                verify(!zones.visible)
+
+                // Case 2: undoPending hides the drop zones mid-hover; finishing it must not reopen them.
+                shelf.draggingClip = root.clip("r1", "a plain note")
+                tryVerify(() => zones.visible && root.named(shelf, "shelfDropZone_d1") !== null)
+                const d1Again = root.named(shelf, "shelfDropZone_d1")
+                waitForRendering(d1Again)
+                const pt2 = d1Again.mapToItem(shelf.contentItem, d1Again.width / 2, d1Again.height / 2)
+                drag.x = pt2.x
+                drag.y = pt2.y
+                drag.Drag.active = true
+                tryVerify(() => shelf.deviceDropHover)
+                shelf.undoPending = true
+                tryVerify(() => !zones.visible && !shelf.deviceDropHover)
+                drag.Drag.cancel()
+                shelf.draggingClip = null
+                shelf.undoPending = false
+                verify(!shelf.deviceDropHover && !zones.visible)
+
+                // Case 3: hiding the Shelf while hovered clears deviceDropHover.
+                shelf.draggingClip = root.clip("r1", "a plain note")
+                tryVerify(() => zones.visible && root.named(shelf, "shelfDropZone_d1") !== null)
+                const d1Third = root.named(shelf, "shelfDropZone_d1")
+                waitForRendering(d1Third)
+                const pt3 = d1Third.mapToItem(shelf.contentItem, d1Third.width / 2, d1Third.height / 2)
+                drag.x = pt3.x
+                drag.y = pt3.y
+                drag.Drag.active = true
+                tryVerify(() => shelf.deviceDropHover)
+                shelf.visible = false
+                tryVerify(() => !shelf.deviceDropHover)
+                drag.Drag.cancel()
+                shelf.draggingClip = null
+            } finally {
+                drag.destroy()
+            }
+        }
+    }
+}

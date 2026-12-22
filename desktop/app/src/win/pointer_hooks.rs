@@ -1,0 +1,1514 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The PC's mouse and keyboard on a phone beside it (#107), on Windows.
+//!
+//! Low-level mouse and keyboard hooks run on a thread of their own while a
+//! phone is set beside the PC. Until the mouse is pushed against the edge
+//! facing the phone they only look. Once it's over there they hold the
+//! cursor still (in the middle of that screen, so Windows never clips a move
+//! towards the edge to nothing) and pass what the mouse and keyboard do to the
+//! phone instead: moves as counts for the phone's own pointer
+//! (`pointer.move`), keys as `mirror.input`. The mouse comes back when the
+//! phone's pointer is pushed against its edge facing the PC, on Ctrl+Alt+Esc,
+//! or as soon as the phone stops answering. `pointer_flow` has the arithmetic.
+//!
+//! Another PC beside this one (D432) takes the mouse the same way
+//! (`pointer_in` over there), and its keys as remote input (`remote.input`),
+//! with this PC's modifiers and keyboard layout.
+//!
+//! A precision touchpad's scrolling never reaches the low-level mouse hook:
+//! Windows turns the two-finger gesture into scrolling for the window under
+//! the cursor itself (#1329). While the mouse is on the phone, a small
+//! invisible window of ours sits under the held cursor, so that scrolling
+//! comes to it and goes on to the phone like a wheel's.
+//!
+//! That window also hides the held cursor (#1329), with "Hide the PC pointer
+//! while it's on the phone" on: it answers `WM_SETCURSOR` with no cursor at
+//! all. Nothing system-wide changes, so the cursor shows again as soon as it
+//! isn't over that window, whatever the way back (`pointer_flow::hides_cursor`),
+//! and there's nothing to put back after a crash. The mouse comes back on
+//! the edge it went over, as far down as the phone's pointer was.
+//!
+//! The hook procedures only track buttons and queue events: Windows drops a
+//! low-level hook that's slow to answer. OLE file drops use a separate STA.
+
+#![allow(unsafe_code)]
+
+use std::path::PathBuf;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, Ordering},
+    mpsc,
+};
+
+use nectarlink_core::{DeviceId, MirrorInput, PointerEdge, PointerMove, PointerScreen};
+use windows::Win32::{
+    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+    System::{
+        LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount, Threading::GetCurrentThreadId,
+    },
+    UI::{
+        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, GetKeyState, GetKeyboardLayout, ToUnicodeEx, VK_LBUTTON, VK_MBUTTON,
+            VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+        },
+        Shell::{
+            QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+        },
+        WindowsAndMessaging::{
+            CURSOR_SHOWING, CURSORINFO, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            DispatchMessageW, GetClipCursor, GetCursorInfo, GetCursorPos, GetMessageW, GetSystemMetrics,
+            HC_ACTION, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG,
+            MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassExW,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS,
+            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
+            SetCursorPos, SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
+            WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPOS, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+            WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        },
+    },
+};
+use windows::core::w;
+
+use super::edge_drop;
+use crate::pointer_flow::{
+    self, Answer, Bounds, DragEvent, DragScroll, EdgeWatch, Held, KeyAction, OnPhone, PcKey, Report, Side, vk,
+};
+
+/// What the hooks saw, and what came back from the phone.
+enum Event {
+    /// The PC's mouse moved (while it's on the PC), at `ms` (hook clock).
+    Moved(i32, i32, u32, bool),
+    /// A shell drop accepted at the edge that faces the phone.
+    FilesDropped {
+        x: i32,
+        y: i32,
+        paths: Vec<PathBuf>,
+    },
+    /// The mouse moved by this much while on the phone (the cursor stays
+    /// put), at this time (ms, the hook's clock).
+    Delta(i32, i32, u32),
+    /// Bits: 1 left, 2 right, 4 middle.
+    Button(u8, bool),
+    Wheel(i8),
+    /// The mouse's back button: Back on the phone.
+    BackButton,
+    Key {
+        code: u16,
+        scan: u16,
+        down: bool,
+    },
+    Entered(Result<PointerScreen, String>),
+    /// What the phone said about where its pointer is, asked during the
+    /// handoff with this number.
+    Where(u32, Answer),
+    /// The phone stopped taking it: a send failed during the handoff with
+    /// this number, or (`None`) the phone went offline.
+    Lost(Option<u32>),
+    Stop,
+}
+
+/// The mouse is on the phone: the hooks hold the cursor and swallow input.
+static ON_PHONE: AtomicBool = AtomicBool::new(false);
+/// Held PC mouse buttons. A drag stays local until OLE accepts its drop.
+static HELD_BUTTONS: AtomicU8 = AtomicU8::new(0);
+/// Where the cursor is held while on the phone: the middle of the screen it
+/// left, so Windows doesn't clip a move towards the edge to nothing.
+static PARK_X: AtomicI32 = AtomicI32::new(0);
+static PARK_Y: AtomicI32 = AtomicI32::new(0);
+/// Where it left the PC's screen, to come back there.
+static EDGE_X: AtomicI32 = AtomicI32::new(0);
+static EDGE_Y: AtomicI32 = AtomicI32::new(0);
+/// When the mouse last came back from the phone (`GetTickCount`), while moves
+/// Windows worked out from the held cursor may still reach the hook; 0 once
+/// a move from where it came back went through.
+static CAME_BACK_AT: AtomicU32 = AtomicU32::new(0);
+/// Wheel turned on the phone but not yet a whole notch (a touchpad's small steps).
+static WHEEL_REST: AtomicI32 = AtomicI32::new(0);
+static EVENTS: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
+/// Which phone is beside the PC, and on which side.
+static TARGET: Mutex<Option<(DeviceId, Side)>> = Mutex::new(None);
+/// The hook thread's ID while it runs, to stop it.
+static HOOKS: Mutex<Option<u32>> = Mutex::new(None);
+/// The window that catches a touchpad's scrolling under the held cursor
+/// (its `HWND`), while the hook thread runs; 0 when there's none.
+static CATCHER: AtomicIsize = AtomicIsize::new(0);
+/// How big that window is, in physical pixels, around the held cursor.
+const CATCHER_SIZE: i32 = 64;
+
+fn queue(event: Event) {
+    if let Some(tx) = EVENTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(event);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a phone is set beside the PC (the edge-drop worker runs for it).
+pub(super) fn is_configured() -> bool {
+    lock(&TARGET).is_some()
+}
+
+/// The phone or tablet beside the PC, while files dropped at its edge can
+/// go to it: it's online and the mouse is on the PC. Not a PC beside this
+/// one, which has no Share sheet, and not an offline phone, whose Share
+/// sheet would open whenever the queued files reached it.
+pub(super) fn phone_drop_target() -> Option<(DeviceId, Side)> {
+    let target = (*lock(&TARGET))?;
+    if ON_PHONE.load(Ordering::Acquire) || pc_has_the_mouse().is_some() {
+        return None;
+    }
+    use nectarlink_core::{DeviceKind, LinkState};
+    crate::core_host::try_host()?
+        .hub
+        .read(|s| {
+            s.devices.iter().any(|d| {
+                d.id == target.0
+                    && matches!(d.info.kind, DeviceKind::Phone | DeviceKind::Tablet)
+                    && matches!(d.link, LinkState::Online { .. })
+            })
+        })
+        .then_some(target)
+}
+
+/// Hands files dropped at the phone's edge to the flow for `target`, which
+/// sends them for the Share sheet and the mouse over at (`x`, `y`). False
+/// when that phone isn't beside the PC any more.
+pub(super) fn queue_file_drop(target: (DeviceId, Side), x: i32, y: i32, paths: Vec<PathBuf>) -> bool {
+    if phone_drop_target() != Some(target) {
+        return false;
+    }
+    // Hold TARGET until the event reaches its flow. configure() changes
+    // TARGET and EVENTS under the same lock, in that order.
+    let current = lock(&TARGET);
+    *current == Some(target)
+        && !ON_PHONE.load(Ordering::Acquire)
+        && lock(&EVENTS).as_ref().is_some_and(|tx| tx.send(Event::FilesDropped { x, y, paths }).is_ok())
+}
+
+/// Sets which phone sits beside the PC, and on which side, or none: starts
+/// or stops watching the mouse. Setting what's already set does nothing.
+pub fn configure(target: Option<(DeviceId, Side)>) {
+    let mut current = lock(&TARGET);
+    if *current == target {
+        return;
+    }
+    *current = target;
+    // The flow for the old phone or side ends, giving the mouse back.
+    queue(Event::Stop);
+    let mut hooks = lock(&HOOKS);
+    match target {
+        None => {
+            *lock(&EVENTS) = None;
+            if let Some(thread) = hooks.take() {
+                // SAFETY: posting WM_QUIT to the hook thread's own queue ends its loop.
+                let _ = unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            }
+            tracing::debug!("not watching the mouse for a phone");
+        }
+        Some((device, side)) => {
+            let (tx, rx) = mpsc::channel();
+            *lock(&EVENTS) = Some(tx.clone());
+            std::thread::Builder::new()
+                .name("pointer-flow".into())
+                .spawn(move || Flow::new(device, side, tx).run(rx))
+                .ok();
+            if hooks.is_none() {
+                *hooks = start_hooks();
+            }
+            tracing::debug!(phone = %device.short(), ?side, hooks = hooks.is_some(), "watching the mouse for a phone");
+        }
+    }
+    drop(hooks);
+    drop(current);
+    edge_drop::pointer_target_changed();
+}
+
+/// Starts the hook thread; its ID once the hooks are in.
+fn start_hooks() -> Option<u32> {
+    let (ready, started) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("pointer-hooks".into()).spawn(move || hook_thread(ready)).ok()?;
+    started.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten()
+}
+
+/// Core events: the phone going away gives the mouse back and resets whether
+/// it can report its pointer position.
+pub fn on_event(event: &nectarlink_core::NodeEvent) {
+    use nectarlink_core::{LinkState, NodeEvent};
+    if let NodeEvent::LinkChanged { device, link } = event
+        && !matches!(link, LinkState::Online { .. })
+        && lock(&TARGET).is_some_and(|(d, _)| d == *device)
+    {
+        queue(Event::Lost(None));
+    }
+}
+
+/// The mouse buttons physically down now, in `HELD_BUTTONS`' bits.
+fn buttons_down() -> u8 {
+    // SAFETY: these calls just read the buttons' physical state.
+    unsafe {
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .into_iter()
+            .enumerate()
+            .fold(0, |held, (i, key)| held | (u8::from(GetAsyncKeyState(i32::from(key.0)) < 0) << i))
+    }
+}
+
+/// Whether a PC mouse button is held. The hooks miss a button going up on
+/// a secure desktop (UAC, Ctrl+Alt+Del); with none down any more, what they
+/// hold is cleared, so a lost release can't keep the mouse on the PC.
+fn buttons_held() -> bool {
+    if HELD_BUTTONS.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    if buttons_down() == 0 {
+        HELD_BUTTONS.store(0, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+fn hook_thread(ready: mpsc::SyncSender<Option<u32>>) {
+    HELD_BUTTONS.store(buttons_down(), Ordering::Relaxed);
+    // SAFETY: the hooks compare the cursor's position with theirs, which is
+    // in physical pixels.
+    let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // SAFETY: plain thread-wide low-level hooks with procedures that live
+    // for the whole program; removed before the thread ends.
+    let hooks = unsafe {
+        (
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0),
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0),
+        )
+    };
+    let (Ok(mouse), Ok(keyboard)) = hooks else {
+        tracing::warn!("can't watch the mouse for a phone beside the PC");
+        let _ = ready.send(None);
+        if let Ok(h) = hooks.0 {
+            // SAFETY: unhooking the hook just set.
+            let _ = unsafe { UnhookWindowsHookEx(h) };
+        }
+        if let Ok(h) = hooks.1 {
+            // SAFETY: as above.
+            let _ = unsafe { UnhookWindowsHookEx(h) };
+        }
+        return;
+    };
+    let catcher = create_catcher();
+    if catcher.is_none() {
+        tracing::warn!("can't catch a touchpad's scrolling for a phone beside the PC");
+    }
+    let mut msg = MSG::default();
+    // SAFETY: create the message queue before configure() can post to it.
+    let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+    let _ = ready.send(Some(unsafe { GetCurrentThreadId() }));
+    // SAFETY: the message loop low-level hooks and the catcher need on their
+    // thread; `msg` came from GetMessageW.
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            DispatchMessageW(&msg);
+        }
+    }
+    ON_PHONE.store(false, Ordering::Release);
+    // SAFETY: unhooking what this thread set.
+    unsafe {
+        let _ = UnhookWindowsHookEx(mouse);
+        let _ = UnhookWindowsHookEx(keyboard);
+    }
+    if let Some(hwnd) = catcher {
+        CATCHER.store(0, Ordering::Release);
+        // SAFETY: the window this thread made.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+/// Makes the window that catches a touchpad's scrolling, hidden, on this
+/// thread, and remembers it in `CATCHER`. Topmost, never active, and all but
+/// see-through (alpha 1 of 255), but not click-through: Windows sends the
+/// touchpad's scrolling to the window under the cursor, and that's it. Being
+/// under the cursor, it also says what the cursor looks like there: nothing,
+/// while it's hidden (#1329).
+fn create_catcher() -> Option<HWND> {
+    let class_name = w!("NectarLinkScrollCatcher");
+    // SAFETY: the running executable's own module handle.
+    let hinstance = unsafe { GetModuleHandleW(None) }.ok()?;
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(catcher_proc),
+        hInstance: hinstance.into(),
+        // SAFETY: a system cursor; no module needed.
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    // SAFETY: a valid class; registering it again (a later hook thread)
+    // fails harmlessly and the first registration stands.
+    unsafe { RegisterClassExW(&wc) };
+    // SAFETY: a hidden top-level popup owned by this thread.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            class_name,
+            w!("NectarLink"),
+            WS_POPUP,
+            0,
+            0,
+            CATCHER_SIZE,
+            CATCHER_SIZE,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }
+    .ok()?;
+    // SAFETY: `hwnd` has WS_EX_LAYERED.
+    let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA) };
+    CATCHER.store(hwnd.0 as isize, Ordering::Release);
+    Some(hwnd)
+}
+
+/// Puts the window that catches a touchpad's scrolling around the cursor
+/// held at `at`, above every other window, or (`None`) hides it. Asynchronous:
+/// the hook thread moves its own window when it next pumps messages.
+fn catch_scroll(at: Option<(i32, i32)>) {
+    let raw = CATCHER.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    let flags = SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    let half = CATCHER_SIZE / 2;
+    // SAFETY: a window of the hook thread's; with SWP_ASYNCWINDOWPOS the
+    // change is posted to that thread rather than waited for. If the window
+    // went with the thread in the meantime, the call just fails.
+    let _ = unsafe {
+        match at {
+            Some((x, y)) => SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x - half,
+                y - half,
+                CATCHER_SIZE,
+                CATCHER_SIZE,
+                flags | SWP_SHOWWINDOW,
+            ),
+            None => SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                flags | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            ),
+        }
+    };
+}
+
+/// Whether the held cursor is hidden now (#1329).
+fn hide_cursor_now() -> bool {
+    pointer_flow::hides_cursor(ON_PHONE.load(Ordering::Acquire), crate::settings::hide_cursor_on_phone())
+}
+
+unsafe extern "system" fn catcher_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match msg {
+            // The cursor over this window: none at all while the mouse is on the
+            // phone. Anywhere else, or once it's back, the window under it sets
+            // it again as usual.
+            WM_SETCURSOR if hide_cursor_now() => {
+                // SAFETY: no cursor is a valid cursor; it only applies while the
+                // cursor is over this thread's window.
+                let _ = unsafe { SetCursor(None) };
+                LRESULT(1)
+            }
+            // Shown under the cursor that's held still: Windows asks it about
+            // the cursor on the next move it works out, and this hides it now.
+            WM_WINDOWPOSCHANGED => {
+                // SAFETY: for WM_WINDOWPOSCHANGED, lparam points at a WINDOWPOS.
+                let pos = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+                if pos.flags.0 & SWP_SHOWWINDOW.0 != 0 && hide_cursor_now() {
+                    // SAFETY: as above.
+                    let _ = unsafe { SetCursor(None) };
+                }
+                // SAFETY: the rest as any window would.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_MOUSEWHEEL => {
+                if ON_PHONE.load(Ordering::Acquire) {
+                    wheel(i32::from((wparam.0 >> 16) as u16 as i16));
+                }
+                LRESULT(0)
+            }
+            // The phone takes no sideways scrolling; it doesn't reach the PC either.
+            WM_MOUSEHWHEEL => LRESULT(0),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            // SAFETY: everything else as any window would.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }))
+    .unwrap_or_else(|_| {
+        // SAFETY: as any window would if the handling above panicked.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    })
+}
+
+/// The wheel turned by `delta` (120 a notch) while the mouse is on the phone:
+/// whole notches go to the phone, a touchpad's small steps add up to them.
+fn wheel(delta: i32) {
+    let mut rest = WHEEL_REST.load(Ordering::Relaxed);
+    let notches = pointer_flow::wheel_notches(&mut rest, delta);
+    WHEEL_REST.store(rest, Ordering::Relaxed);
+    if notches != 0 {
+        queue(Event::Wheel(notches.clamp(-127, 127) as i8));
+    }
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if code == HC_ACTION as i32 {
+            // SAFETY: for HC_ACTION, lparam points at an MSLLHOOKSTRUCT.
+            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            let msg = wparam.0 as u32;
+            track_buttons(msg, info.mouseData);
+            if ON_PHONE.load(Ordering::Acquire) {
+                match msg {
+                    WM_MOUSEMOVE => {
+                        let (px, py) = (PARK_X.load(Ordering::Relaxed), PARK_Y.load(Ordering::Relaxed));
+                        queue(Event::Delta(info.pt.x - px, info.pt.y - py, info.time));
+                    }
+                    WM_LBUTTONDOWN => queue(Event::Button(1, true)),
+                    WM_LBUTTONUP => queue(Event::Button(1, false)),
+                    WM_RBUTTONDOWN => queue(Event::Button(2, true)),
+                    WM_RBUTTONUP => queue(Event::Button(2, false)),
+                    WM_MBUTTONDOWN => queue(Event::Button(4, true)),
+                    WM_MBUTTONUP => queue(Event::Button(4, false)),
+                    WM_MOUSEWHEEL => wheel(i32::from((info.mouseData >> 16) as i16)),
+                    WM_XBUTTONDOWN if (info.mouseData >> 16) & 1 != 0 => queue(Event::BackButton),
+                    WM_XBUTTONUP | WM_XBUTTONDOWN => {}
+                    _ => {}
+                }
+                // Swallowed: the cursor stays put and nothing on the PC sees it.
+                return LRESULT(1);
+            }
+            if msg == WM_MOUSEMOVE && from_held_cursor(info.pt.x, info.pt.y) {
+                // It would put the cursor back in the middle of the screen,
+                // over where the mouse just came back.
+                return LRESULT(1);
+            }
+            if msg == WM_MOUSEMOVE {
+                // Leave gestures promoted from pen or touch on the PC.
+                let from_pen_or_touch = info.dwExtraInfo & 0xffff_ff00 == 0xff51_5700;
+                let can_push = HELD_BUTTONS.load(Ordering::Relaxed) == 0 && !from_pen_or_touch;
+                queue(Event::Moved(info.pt.x, info.pt.y, info.time, can_push));
+            }
+        }
+        // SAFETY: passing the event on, as every hook must.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }))
+    .unwrap_or_else(|_| {
+        // SAFETY: passing the event on if the hook body panicked.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    })
+}
+
+/// Whether a move to (`x`, `y`), just after the mouse came back from the
+/// phone, was worked out from where the cursor was held over there
+/// (`pointer_flow::held_move`). The first move that wasn't ends the watch.
+fn from_held_cursor(x: i32, y: i32) -> bool {
+    let came_back = CAME_BACK_AT.load(Ordering::Acquire);
+    if came_back == 0 {
+        return false;
+    }
+    // SAFETY: GetTickCount has no preconditions.
+    if unsafe { GetTickCount() }.wrapping_sub(came_back) > pointer_flow::RETURN_GUARD_MS {
+        CAME_BACK_AT.store(0, Ordering::Release);
+        return false;
+    }
+    let park = (PARK_X.load(Ordering::Relaxed), PARK_Y.load(Ordering::Relaxed));
+    // In a low-level hook, the cursor is still where it was before this move.
+    let Some(now) = cursor() else { return false };
+    if pointer_flow::held_move((x, y), now, park) {
+        return true;
+    }
+    CAME_BACK_AT.store(0, Ordering::Release);
+    false
+}
+
+fn track_buttons(msg: u32, data: u32) {
+    let (bit, down) = match msg {
+        WM_LBUTTONDOWN => (1, true),
+        WM_LBUTTONUP => (1, false),
+        WM_RBUTTONDOWN => (2, true),
+        WM_RBUTTONUP => (2, false),
+        WM_MBUTTONDOWN => (4, true),
+        WM_MBUTTONUP => (4, false),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => (if data >> 16 == 1 { 8 } else { 16 }, msg == WM_XBUTTONDOWN),
+        _ => return,
+    };
+    if down {
+        HELD_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        HELD_BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    // A hook runs on its installing thread. Keep ownership across a return
+    // to the PC until the matching release, but not across hook lifetimes.
+    static REMOTE_KEYS: [std::cell::Cell<bool>; 256] = const { [const { std::cell::Cell::new(false) }; 256] };
+}
+
+fn swallow_key(remote: &std::cell::Cell<bool>, on_phone: bool, down: bool, held_here: bool) -> bool {
+    if !down {
+        return remote.replace(false);
+    }
+    // A repeat after crossing the edge isn't a new press. Suppress the
+    // repeat over there, but Windows still needs the original release.
+    remote.set(on_phone && !held_here);
+    on_phone
+}
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if code == HC_ACTION as i32 {
+            // SAFETY: for HC_ACTION, lparam points at a KBDLLHOOKSTRUCT.
+            let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+            let on_phone = ON_PHONE.load(Ordering::Acquire);
+            // The low-level hook runs before Windows updates async key state.
+            // SAFETY: querying the virtual key supplied by Windows.
+            let held_here = down && on_phone && unsafe { GetAsyncKeyState(info.vkCode as i32) < 0 };
+            if (down || up)
+                && REMOTE_KEYS.with(|keys| {
+                    keys.get(info.vkCode as usize)
+                        .is_some_and(|key| swallow_key(key, on_phone, down, held_here))
+                })
+            {
+                if on_phone && !held_here {
+                    queue(Event::Key { code: info.vkCode as u16, scan: info.scanCode as u16, down });
+                }
+                return LRESULT(1);
+            }
+        }
+        // SAFETY: passing the event on.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }))
+    .unwrap_or_else(|_| {
+        // SAFETY: passing the event on if the hook body panicked.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    })
+}
+
+/// The PC's screens together.
+pub(super) fn desktop() -> Bounds {
+    // SAFETY: GetSystemMetrics has no preconditions.
+    let (x, y, w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    Bounds { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// The screen at (`x`, `y`).
+fn screen_at(x: i32, y: i32) -> Bounds {
+    // SAFETY: MonitorFromPoint always returns a monitor with this flag;
+    // GetMonitorInfoW fills a struct sized for it.
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info =
+            MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let r = info.rcMonitor;
+            Bounds { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+        } else {
+            desktop()
+        }
+    }
+}
+
+/// What goes to the phone (or the other PC), in order.
+enum Out {
+    Move(PointerMove),
+    Input(MirrorInput),
+    /// A key or text for another PC (D432).
+    Remote(nectarlink_core::RemoteInput),
+    Leave,
+}
+
+/// Sends to the phone in the order things happened, merging moves that
+/// queued up while a send was slow. A failed send gives the mouse back, if
+/// it's still the `handoff` this sender is for.
+fn sender(device: DeviceId, handoff: u32) -> tokio::sync::mpsc::UnboundedSender<Out> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
+    crate::core_host::spawn(async move {
+        let Some(node) = crate::core_host::node() else { return queue(Event::Lost(Some(handoff))) };
+        let mut held: Option<Out> = None;
+        loop {
+            let next = match held.take() {
+                Some(out) => out,
+                None => match rx.recv().await {
+                    Some(out) => out,
+                    None => return,
+                },
+            };
+            let result = match next {
+                Out::Move(mut moved) => {
+                    // What one move can't carry goes next, ahead of anything
+                    // else: the PC already counted it, so dropping it would
+                    // leave the phone's pointer short of where the PC has it.
+                    let nothing = PointerMove { dx: 0, dy: 0, ..moved };
+                    let mut rest = pointer_flow::merge_move(&mut moved, nothing);
+                    while rest.is_none() {
+                        match rx.try_recv() {
+                            Ok(Out::Move(m))
+                                if m.buttons == moved.buttons && m.wheel == 0 && moved.wheel == 0 =>
+                            {
+                                rest = pointer_flow::merge_move(&mut moved, m);
+                            }
+                            Ok(other) => {
+                                held = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some(rest) = rest {
+                        held = Some(Out::Move(rest));
+                    }
+                    node.pointer_move(device, moved).await
+                }
+                Out::Input(mut input) => {
+                    if matches!(
+                        input,
+                        MirrorInput::Touch { action: nectarlink_core::TouchAction::Move, pointer: 0, .. }
+                    ) {
+                        loop {
+                            match rx.try_recv() {
+                                Ok(Out::Input(
+                                    next_touch @ MirrorInput::Touch {
+                                        action: nectarlink_core::TouchAction::Move,
+                                        pointer: 0,
+                                        ..
+                                    },
+                                )) => {
+                                    input = next_touch;
+                                }
+                                Ok(other) => {
+                                    held = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    node.mirror_input(device, nectarlink_core::MIRROR_SCREEN, input).await
+                }
+                Out::Remote(input) => node.remote_input(device, input).await,
+                Out::Leave => {
+                    let _ = node.pointer_leave(device).await;
+                    return;
+                }
+            };
+            if let Err(e) = result {
+                tracing::info!(error = %e, "the phone stopped taking the PC's mouse");
+                return queue(Event::Lost(Some(handoff)));
+            }
+        }
+    });
+    tx
+}
+
+fn send_drag_events(out: &tokio::sync::mpsc::UnboundedSender<Out>, buttons: u8, events: Vec<DragEvent>) {
+    for ev in events {
+        match ev {
+            DragEvent::Touch(input) => {
+                let _ = out.send(Out::Input(input));
+            }
+            DragEvent::SyncMove(dx, dy) => {
+                let _ = out.send(Out::Move(PointerMove { dx, dy, buttons, wheel: 0 }));
+            }
+            DragEvent::Click => {
+                let _ = out.send(Out::Move(PointerMove { dx: 0, dy: 0, buttons: buttons | 1, wheel: 0 }));
+                let _ = out.send(Out::Move(PointerMove { dx: 0, dy: 0, buttons, wheel: 0 }));
+            }
+        }
+    }
+}
+
+/// Modifier keys held, as the hooks saw them (they're swallowed, so Windows'
+/// own key state doesn't change while the mouse is on the phone).
+#[derive(Default)]
+struct Mods {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    caps: bool,
+    win: bool,
+    /// Win went down and nothing else since: on its own, it opens Start.
+    win_alone: bool,
+}
+
+impl Mods {
+    fn key(&mut self, code: u16, down: bool) {
+        match code {
+            vk::SHIFT | vk::LSHIFT | vk::RSHIFT => self.shift = down,
+            vk::CONTROL | vk::LCONTROL | vk::RCONTROL => self.ctrl = down,
+            vk::MENU | vk::LMENU | vk::RMENU => self.alt = down,
+            vk::CAPITAL if down => self.caps = !self.caps,
+            vk::LWIN | vk::RWIN => {
+                self.win = down;
+                if down {
+                    self.win_alone = true;
+                }
+            }
+            _ if down => self.win_alone = false,
+            _ => {}
+        }
+    }
+
+    fn held(&self) -> Held {
+        Held { ctrl: self.ctrl, alt: self.alt, shift: self.shift, win: self.win }
+    }
+
+    /// What the key types on the PC's keyboard layout, with these held.
+    fn text(&self, code: u16, scan: u16) -> Option<String> {
+        let mut state = [0u8; 256];
+        let set = |state: &mut [u8; 256], k: u16| state[k as usize] = 0x80;
+        if self.shift {
+            set(&mut state, vk::SHIFT);
+        }
+        if self.ctrl {
+            set(&mut state, vk::CONTROL);
+        }
+        if self.alt {
+            set(&mut state, vk::MENU);
+        }
+        if self.caps {
+            state[vk::CAPITAL as usize] = 0x01;
+        }
+        let mut buf = [0u16; 8];
+        // SAFETY: a key state of 256 bytes and a buffer for the result; flag 4
+        // leaves the layout's dead-key state alone.
+        let n = unsafe {
+            let layout = GetKeyboardLayout(0);
+            ToUnicodeEx(code as u32, scan as u32, &state, &mut buf, 4, Some(layout))
+        };
+        if n <= 0 {
+            return None;
+        }
+        let text = String::from_utf16_lossy(&buf[..n as usize]);
+        (!text.chars().any(char::is_control)).then_some(text)
+    }
+}
+
+enum State {
+    Watching(EdgeWatch),
+    /// Asked the phone to show its pointer; the reply's on its way.
+    Entering {
+        at: (i32, i32),
+        y: f32,
+    },
+    OnPhone {
+        track: OnPhone,
+        out: tokio::sync::mpsc::UnboundedSender<Out>,
+        buttons: u8,
+        drag: DragScroll,
+        asked_where: bool,
+        /// The held cursor was found moved during this handoff (logged once).
+        held_again: bool,
+        entry_edge: Option<(i32, i32)>,
+    },
+}
+
+struct Flow {
+    device: DeviceId,
+    side: Side,
+    state: State,
+    mods: Mods,
+    events: mpsc::Sender<Event>,
+    /// Another PC, not a phone (D432).
+    to_pc: bool,
+    /// Counts the times the mouse went over, so an answer or a failed send
+    /// from an earlier time doesn't act on this one.
+    handoff: u32,
+    /// The phone said it can't report where its pointer is during this
+    /// connection: skip `pointer.where` on later handoffs until the phone
+    /// disconnects (or the configured target changes) (#1455).
+    cant_say_where: bool,
+}
+
+/// Gives the PC its mouse and keyboard back if the flow's thread panics:
+/// with `ON_PHONE` left set, the hooks would swallow them until NectarLink quit.
+struct GiveBackOnPanic;
+
+impl Drop for GiveBackOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() && ON_PHONE.swap(false, Ordering::AcqRel) {
+            catch_scroll(None);
+            crate::input_share::leave_remote();
+        }
+    }
+}
+
+/// Whether `device` is a PC (a desktop or laptop) rather than a phone.
+fn is_pc(device: DeviceId) -> bool {
+    use nectarlink_core::DeviceKind;
+    crate::core_host::host().hub.read(|s| {
+        s.devices
+            .iter()
+            .find(|d| d.id == device)
+            .is_some_and(|d| matches!(d.info.kind, DeviceKind::Desktop | DeviceKind::Laptop))
+    })
+}
+
+impl Flow {
+    fn new(device: DeviceId, side: Side, events: mpsc::Sender<Event>) -> Self {
+        Flow {
+            device,
+            side,
+            state: State::Watching(EdgeWatch::new(side)),
+            mods: Mods::default(),
+            events,
+            to_pc: is_pc(device),
+            handoff: 0,
+            cant_say_where: false,
+        }
+    }
+
+    fn track_for_handoff(&self, screen: PointerScreen, edge: PointerEdge, fraction: f32) -> OnPhone {
+        let track = OnPhone::new(screen, edge, fraction);
+        if self.cant_say_where { track.with_count_only() } else { track }
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Event>) {
+        let _give_back = GiveBackOnPanic;
+        // SAFETY: this thread uses screen coordinates from the low-level
+        // hooks and the drop target, both in physical pixels.
+        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        while let Ok(event) = rx.recv() {
+            if matches!(event, Event::Stop) {
+                self.come_back(None, "stopped");
+                return;
+            }
+            self.handle(event);
+        }
+        self.come_back(None, "stopped");
+    }
+
+    fn handle(&mut self, event: Event) {
+        match (&mut self.state, event) {
+            (State::Watching(watch), Event::Moved(x, y, ms, can_push)) => {
+                if !can_push {
+                    watch.clear_push();
+                    // Clears a release the hooks missed, for the next move.
+                    let _ = buttons_held();
+                    return;
+                }
+                let desk = desktop();
+                let clamped_x = x.clamp(desk.left, desk.right - 1);
+                let clamped_y = y.clamp(desk.top, desk.bottom - 1);
+                let screen = screen_at(clamped_x, clamped_y);
+                let zone = crate::settings::beside_edge_zone(&self.device);
+                let dwell_ms = crate::settings::beside_dwell_ms(&self.device);
+                if watch.moved(x, y, ms, desk, screen, zone, dwell_ms) {
+                    if let Some(why) = pc_has_the_mouse() {
+                        tracing::debug!(why, "the mouse stays: an app here has it");
+                        watch.disarm();
+                        return;
+                    }
+                    tracing::debug!(x, y, "the mouse pushed against the edge facing the phone");
+                    if !buttons_held() {
+                        self.go_over(x, y);
+                    }
+                }
+            }
+            (state, Event::FilesDropped { x, y, paths }) => {
+                let watching = matches!(state, State::Watching(_));
+                if watching {
+                    self.go_over(x, y);
+                }
+                crate::transfers::send_share(self.device, paths);
+            }
+            (State::Entering { at, y }, Event::Entered(Ok(screen))) => {
+                // A new local gesture can begin while the phone answers.
+                if buttons_held() || pc_has_the_mouse().is_some() {
+                    let _ = sender(self.device, self.handoff).send(Out::Leave);
+                    self.come_back(None, "a local drag began");
+                    return;
+                }
+                let ((x, py), fraction) = (*at, *y);
+                // The hook sees where a push would have gone, past the edge:
+                // it comes back to the edge itself.
+                let desk = desktop();
+                let x = x.clamp(desk.left, desk.right - 1);
+                let py = py.clamp(desk.top, desk.bottom - 1);
+                EDGE_X.store(x, Ordering::Relaxed);
+                EDGE_Y.store(py, Ordering::Relaxed);
+                let monitor = screen_at(x, py);
+                let (cx, cy) = ((monitor.left + monitor.right) / 2, (monitor.top + monitor.bottom) / 2);
+                PARK_X.store(cx, Ordering::Relaxed);
+                PARK_Y.store(cy, Ordering::Relaxed);
+                // SAFETY: SetCursorPos has no preconditions.
+                let _ = unsafe { SetCursorPos(cx, cy) };
+                // SAFETY: GetKeyState has no preconditions.
+                let caps = unsafe { GetKeyState(vk::CAPITAL as i32) } & 1 != 0;
+                self.mods = Mods { caps, ..Mods::default() };
+                let edge: PointerEdge = self.side.phone_edge();
+                let out = sender(self.device, self.handoff);
+                let track = self.track_for_handoff(screen, edge, fraction);
+                self.state = State::OnPhone {
+                    track,
+                    out,
+                    buttons: 0,
+                    drag: DragScroll::default(),
+                    asked_where: false,
+                    held_again: false,
+                    entry_edge: Some((x - cx, py - cy)),
+                };
+                ON_PHONE.store(true, Ordering::Release);
+                // A touchpad's scrolling goes to the window under the cursor.
+                catch_scroll(Some((cx, cy)));
+                crate::input_share::enter_remote(self.device);
+                tracing::info!(
+                    handoff = self.handoff,
+                    width = screen.width,
+                    height = screen.height,
+                    scale = screen.scale,
+                    "the PC's mouse is on the phone"
+                );
+            }
+            (State::Entering { .. }, Event::Entered(Err(reason))) => {
+                tracing::info!(reason, "the phone can't take the PC's mouse");
+                let mut watch = EdgeWatch::new(self.side);
+                // Not again on every push: once back from the edge.
+                watch.disarm();
+                self.state = State::Watching(watch);
+            }
+            (
+                State::OnPhone { track, out, buttons, drag, asked_where, held_again, entry_edge },
+                Event::Delta(dx, dy, ms),
+            ) => {
+                // Moves are measured from where the cursor is held: one that
+                // isn't there any more would add its distance to every move.
+                if let Some((off_x, off_y)) = hold_cursor() {
+                    if !*held_again {
+                        *held_again = true;
+                        tracing::info!(off_x, off_y, "the held cursor had moved; held again");
+                    }
+                    return;
+                }
+                if pointer_flow::queued_edge_move(entry_edge, (dx, dy)) || (dx == 0 && dy == 0) {
+                    return;
+                }
+                let step = track.moved(dx, dy, ms);
+                if drag.is_active() {
+                    if step.dx != 0 || step.dy != 0 {
+                        let events = drag.moved(step.dx, step.dy, track.position(), track);
+                        send_drag_events(out, *buttons, events);
+                    }
+                } else if step.dx != 0 || step.dy != 0 {
+                    let _ = out.send(Out::Move(PointerMove {
+                        dx: step.dx,
+                        dy: step.dy,
+                        buttons: *buttons,
+                        wheel: 0,
+                    }));
+                }
+                // At the edge facing the PC and pushing on: if the phone
+                // already said it can't report its pointer position, come back
+                // straight away; otherwise ask once at a time (#1455).
+                if step.pushing_out && *buttons == 0 && !drag.is_active() {
+                    if track.count_only() {
+                        let fraction = track.height_fraction();
+                        self.come_back(Some(fraction), "at the edge");
+                    } else if !*asked_where {
+                        *asked_where = true;
+                        let (device, handoff) = (self.device, self.handoff);
+                        crate::core_host::spawn(async move {
+                            let answer = match crate::core_host::node() {
+                                Some(node) => match node.pointer_where(device).await {
+                                    Ok(at) => Answer::At(at),
+                                    // "The phone's pointer isn't showing": Android
+                                    // 13 and older can't say where it is.
+                                    Err(nectarlink_core::Error::NotFound) => Answer::CantSay,
+                                    Err(e) => {
+                                        tracing::info!(error = %e, "the phone didn't say where its pointer is");
+                                        Answer::Failed
+                                    }
+                                },
+                                None => Answer::Failed,
+                            };
+                            queue(Event::Where(handoff, answer));
+                        });
+                    }
+                }
+            }
+            (State::OnPhone { track, asked_where, .. }, Event::Where(handoff, answer))
+                if handoff == self.handoff =>
+            {
+                *asked_where = false;
+                if answer == Answer::CantSay {
+                    self.cant_say_where = true;
+                    if !track.count_only() {
+                        tracing::info!(
+                            "the phone can't say where its pointer is; the PC follows its own count, allowing for Android speeding it up"
+                        );
+                    }
+                }
+                match track.answered(answer) {
+                    Report::AtExit => {
+                        let fraction = track.height_fraction();
+                        self.come_back(Some(fraction), "at the edge");
+                    }
+                    Report::Stuck => {
+                        tracing::info!("the phone's pointer isn't moving; the mouse comes back");
+                        let fraction = track.height_fraction();
+                        self.come_back(Some(fraction), "pointer stuck");
+                    }
+                    Report::NoAnswer => {
+                        let fraction = track.height_fraction();
+                        self.come_back(Some(fraction), "no answer");
+                    }
+                    Report::Elsewhere => {}
+                }
+            }
+            (State::OnPhone { track, out, buttons, drag, .. }, Event::Button(bit, down)) => {
+                if bit == 1 && !self.to_pc {
+                    if down && *buttons == 0 && crate::settings::beside_drag_to_scroll(&self.device) {
+                        drag.left_down(track.position());
+                        return;
+                    }
+                    if !down && drag.is_active() {
+                        let events = drag.left_up(track);
+                        send_drag_events(out, *buttons, events);
+                        return;
+                    }
+                }
+                *buttons = if down { *buttons | bit } else { *buttons & !bit };
+                let _ = out.send(Out::Move(PointerMove { dx: 0, dy: 0, buttons: *buttons, wheel: 0 }));
+            }
+            (State::OnPhone { out, buttons, .. }, Event::Wheel(notches)) => {
+                let _ = out.send(Out::Move(PointerMove { dx: 0, dy: 0, buttons: *buttons, wheel: notches }));
+            }
+            (State::OnPhone { out, .. }, Event::BackButton) => {
+                let back = if self.to_pc {
+                    // Back in a browser or Explorer.
+                    Out::Remote(nectarlink_core::RemoteInput::Key {
+                        key: nectarlink_core::remote_keys::LEFT.into(),
+                        mods: vec![nectarlink_core::KeyMod::Alt],
+                    })
+                } else {
+                    Out::Input(MirrorInput::Key { key: nectarlink_core::mirror_keys::BACK.into() })
+                };
+                let _ = out.send(back);
+            }
+            (State::OnPhone { .. }, Event::Key { code, scan, down }) => self.key(code, scan, down),
+            (_, Event::Lost(None)) => {
+                self.cant_say_where = false;
+                if matches!(self.state, State::OnPhone { .. }) {
+                    self.come_back(None, "phone lost");
+                }
+            }
+            (State::OnPhone { .. }, Event::Lost(Some(handoff))) if handoff == self.handoff => {
+                self.come_back(None, "phone lost")
+            }
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, code: u16, scan: u16, down: bool) {
+        let win_alone = self.mods.win_alone;
+        self.mods.key(code, down);
+        if self.to_pc {
+            return self.pc_key(code, scan, down, win_alone);
+        }
+        if !down {
+            return;
+        }
+        let State::OnPhone { out, .. } = &self.state else { return };
+        let (ctrl, alt, shift) = (self.mods.ctrl, self.mods.alt, self.mods.shift);
+        let action = pointer_flow::phone_key_action(code, ctrl, alt, shift, crate::settings::enter_sends());
+        let input = match action {
+            KeyAction::Key(key) => Some(MirrorInput::Key { key: key.into() }),
+            KeyAction::Text => self.mods.text(code, scan).map(|text| MirrorInput::Text { text }),
+            KeyAction::NewLine => Some(MirrorInput::Text { text: "\n".into() }),
+            KeyAction::Paste => match super::clipboard::read_for_paste() {
+                super::clipboard::Clip::Text { text, .. }
+                    if !text.is_empty() && text.len() <= nectarlink_core::MIRROR_MAX_TEXT_BYTES =>
+                {
+                    Some(MirrorInput::Text { text })
+                }
+                _ => None,
+            },
+            KeyAction::Leave => {
+                let fraction = match &self.state {
+                    State::OnPhone { track, .. } => track.height_fraction(),
+                    _ => 0.5,
+                };
+                return self.come_back(Some(fraction), "ctrl+alt+esc");
+            }
+            KeyAction::Ignore => None,
+        };
+        if let Some(input) = input {
+            let _ = out.send(Out::Input(input));
+        }
+    }
+
+    /// A key while the mouse is on another PC (D432).
+    fn pc_key(&mut self, code: u16, scan: u16, down: bool, win_alone: bool) {
+        use nectarlink_core::RemoteInput;
+        let State::OnPhone { out, .. } = &self.state else { return };
+        if !down {
+            // Win pressed and let go on its own: Start over there.
+            if (code == vk::LWIN || code == vk::RWIN) && win_alone {
+                let _ = out.send(Out::Remote(RemoteInput::Key {
+                    key: nectarlink_core::remote_keys::WIN.into(),
+                    mods: Vec::new(),
+                }));
+            }
+            return;
+        }
+        let held = self.mods.held();
+        let input = match pointer_flow::pc_key(code, held) {
+            PcKey::Key(key) => Some(RemoteInput::Key { key: key.into(), mods: held.mods() }),
+            PcKey::Text => self.mods.text(code, scan).map(|text| RemoteInput::Text { text }),
+            PcKey::Leave => {
+                let fraction = match &self.state {
+                    State::OnPhone { track, .. } => track.height_fraction(),
+                    _ => 0.5,
+                };
+                return self.come_back(Some(fraction), "ctrl+alt+esc");
+            }
+            PcKey::Ignore => None,
+        };
+        if let Some(input) = input.filter(RemoteInput::is_valid) {
+            let _ = out.send(Out::Remote(input));
+        }
+    }
+
+    /// Asks the phone to show its pointer, from the PC's mouse at (`x`, `y`).
+    fn go_over(&mut self, x: i32, y: i32) {
+        let screen = screen_at(x, y);
+        let fraction = pointer_flow::fraction(y, screen.top, screen.bottom);
+        self.handoff = self.handoff.wrapping_add(1);
+        self.state = State::Entering { at: (x, y), y: fraction };
+        let (device, edge) = (self.device, self.side.phone_edge());
+        let events = self.events.clone();
+        crate::core_host::spawn(async move {
+            let result = match crate::core_host::node() {
+                Some(node) => node.pointer_enter(device, edge, fraction).await.map_err(|e| e.to_string()),
+                None => Err("not started".into()),
+            };
+            let _ = events.send(Event::Entered(result));
+        });
+    }
+
+    /// The mouse comes back to the PC, at the edge facing the phone,
+    /// `fraction` of the way down (or where it was held), for the reason `why`
+    /// (logged).
+    fn come_back(&mut self, fraction: Option<f32>, why: &'static str) {
+        if let State::OnPhone { track, out, buttons, drag, .. } = &mut self.state {
+            if let Some(up) = drag.cancel(track) {
+                let _ = out.send(Out::Input(up));
+            }
+            // Nothing stays held on the phone.
+            if *buttons != 0 {
+                let _ = out.send(Out::Move(PointerMove { dx: 0, dy: 0, buttons: 0, wheel: 0 }));
+            }
+            let _ = out.send(Out::Leave);
+        }
+        if ON_PHONE.load(Ordering::Acquire) {
+            let edge = (EDGE_X.load(Ordering::Relaxed), EDGE_Y.load(Ordering::Relaxed));
+            let (x, y) = pointer_flow::return_point(edge, fraction, screen_at(edge.0, edge.1));
+            // The cursor goes to the edge while the hooks still swallow the
+            // mouse, and only then do they let it through: a move they then
+            // see either started from the edge, or was worked out from the
+            // held cursor before it moved, and that one they drop rather
+            // than let it land the cursor back in the middle of the screen.
+            // At the edge it's off the window that hid it (#1329), so it
+            // shows there, not in the middle first.
+            // SAFETY: SetCursorPos has no preconditions.
+            let _ = unsafe { SetCursorPos(x, y) };
+            // SAFETY: GetTickCount has no preconditions.
+            let now = unsafe { GetTickCount() };
+            CAME_BACK_AT.store(now.max(1), Ordering::Release);
+        }
+        let was_on_phone = ON_PHONE.swap(false, Ordering::AcqRel);
+        if was_on_phone {
+            catch_scroll(None);
+            crate::input_share::leave_remote();
+            tracing::info!(why, handoff = self.handoff, "the PC's mouse is back");
+        }
+        let mut watch = EdgeWatch::new(self.side);
+        watch.disarm();
+        self.state = State::Watching(watch);
+    }
+}
+
+/// Puts the cursor back where it's held while the mouse is on the phone, if
+/// it isn't there: how far off it was, or `None` when it was in place.
+///
+/// The hook measures each move from that point. A move already on its way
+/// as the cursor was first held there can still land it at the edge, and
+/// another app can move it; every move after would then carry that distance
+/// as well, sending the phone's pointer off to one side whichever way the
+/// mouse moved. Where it can't go back (an app holds it elsewhere), moves
+/// are measured from where it is.
+fn hold_cursor() -> Option<(i32, i32)> {
+    let park = (PARK_X.load(Ordering::Relaxed), PARK_Y.load(Ordering::Relaxed));
+    let now = cursor()?;
+    if now == park {
+        return None;
+    }
+    // SAFETY: SetCursorPos has no preconditions.
+    let _ = unsafe { SetCursorPos(park.0, park.1) };
+    if let Some(after) = cursor()
+        && after != park
+    {
+        PARK_X.store(after.0, Ordering::Relaxed);
+        PARK_Y.store(after.1, Ordering::Relaxed);
+        catch_scroll(Some(after));
+    }
+    Some((now.0 - park.0, now.1 - park.1))
+}
+
+/// Why the mouse should stay on this PC though it's pushed against the edge,
+/// or `None` when it may go: a game or other app in full screen, or one that
+/// has hidden the cursor or held it inside its window. A game pushing the
+/// cursor against the edge isn't the user reaching for the phone, and once
+/// over, the mouse and keyboard would have left the game.
+fn pc_has_the_mouse() -> Option<&'static str> {
+    let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+    // SAFETY: GetCursorInfo fills the struct whose size it's given.
+    if unsafe { GetCursorInfo(&mut info) }.is_ok() && info.flags.0 & CURSOR_SHOWING.0 == 0 {
+        return Some("the cursor is hidden");
+    }
+    let mut clip = RECT::default();
+    // SAFETY: GetClipCursor writes the rectangle.
+    if unsafe { GetClipCursor(&mut clip) }.is_ok() {
+        let desk = desktop();
+        if clip.left > desk.left
+            || clip.top > desk.top
+            || clip.right < desk.right
+            || clip.bottom < desk.bottom
+        {
+            return Some("an app holds the cursor in its window");
+        }
+    }
+    // SAFETY: no preconditions; it only reports.
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE) => {
+            Some("an app is in full screen")
+        }
+        _ => None,
+    }
+}
+
+/// The cursor's current position, in the calling thread's screen coordinates.
+pub(super) fn cursor() -> Option<(i32, i32)> {
+    let mut p = POINT::default();
+    // SAFETY: GetCursorPos writes the point.
+    unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::{
+        System::Threading::GetCurrentProcessId,
+        UI::WindowsAndMessaging::{GetWindowThreadProcessId, HTCLIENT, SendMessageW, WindowFromPoint},
+    };
+
+    use super::*;
+
+    #[test]
+    fn cant_say_where_persists_for_handoffs_and_clears_on_disconnect() {
+        let (events, _rx) = mpsc::channel();
+        let (out, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let screen = PointerScreen { width: 1080, height: 2400, scale: 2.0 };
+        let mut track = OnPhone::new(screen, PointerEdge::Left, 0.5);
+        // Well away from the exit edge so Answer::CantSay yields Elsewhere (no come_back).
+        track.moved(1000, 0, 0);
+        let mut flow = Flow {
+            device: DeviceId([1; 32]),
+            side: Side::Right,
+            state: State::OnPhone {
+                track,
+                out,
+                buttons: 0,
+                drag: DragScroll::default(),
+                asked_where: true,
+                held_again: false,
+                entry_edge: None,
+            },
+            mods: Mods::default(),
+            events,
+            to_pc: false,
+            handoff: 1,
+            cant_say_where: false,
+        };
+
+        // Stale answer from an earlier handoff is ignored.
+        flow.handle(Event::Where(0, Answer::CantSay));
+        assert!(!flow.cant_say_where);
+
+        // Current handoff latches count_only and remembers it for future handoffs.
+        flow.handle(Event::Where(1, Answer::CantSay));
+        assert!(flow.cant_say_where);
+        assert!(flow.track_for_handoff(screen, PointerEdge::Left, 0.5).count_only());
+
+        // A single-handoff loss keeps the flag; a disconnect clears it.
+        flow.state = State::Watching(EdgeWatch::new(Side::Right));
+        flow.handle(Event::Lost(Some(1)));
+        assert!(flow.cant_say_where);
+        flow.handle(Event::Lost(None));
+        assert!(!flow.cant_say_where);
+        assert!(!flow.track_for_handoff(screen, PointerEdge::Left, 0.5).count_only());
+    }
+
+    #[test]
+    fn key_release_follows_the_original_press_across_the_edge() {
+        let key = std::cell::Cell::new(false);
+        assert!(!swallow_key(&key, false, true, false));
+        assert!(!swallow_key(&key, true, false, false), "pre-held modifier");
+        assert!(swallow_key(&key, true, true, true), "repeat of a local press");
+        assert!(!swallow_key(&key, true, false, false));
+        assert!(swallow_key(&key, true, true, false));
+        assert!(swallow_key(&key, true, false, false), "remote modifier release");
+        assert!(swallow_key(&key, true, true, false));
+        assert!(swallow_key(&key, false, false, false), "no stray release on return");
+        assert!(!swallow_key(&key, true, false, false), "ownership cleared");
+    }
+
+    /// The window under (`x`, `y`) and the process it belongs to.
+    fn window_at(x: i32, y: i32) -> (isize, u32) {
+        // SAFETY: plain queries.
+        unsafe {
+            let hwnd = WindowFromPoint(POINT { x, y });
+            let mut process = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut process));
+            (hwnd.0 as isize, process)
+        }
+    }
+
+    /// Waits up to two seconds for the window under `at` to be ours or not.
+    fn wait_for_ours(at: (i32, i32), ours: bool) -> (isize, u32) {
+        // SAFETY: no preconditions.
+        let me = unsafe { GetCurrentProcessId() };
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let found = window_at(at.0, at.1);
+            if (found.1 == me) == ours || Instant::now() > until {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Windows hands a precision touchpad's two-finger scroll to the window
+    /// under the cursor rather than to the low-level hook (#1329). While the
+    /// mouse is on the phone, the window under the held cursor has to be
+    /// NectarLink's, and what it's given has to reach the phone.
+    #[test]
+    fn touchpad_scrolling_over_the_held_cursor_goes_to_the_phone() {
+        // SAFETY: this thread compares screen positions with the hook
+        // thread's, which are in physical pixels.
+        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let (tx, rx) = mpsc::channel();
+        *lock(&EVENTS) = Some(tx);
+        // The hook thread's window and message loop, without the hooks.
+        let (made, ready) = mpsc::sync_channel(1);
+        let pump = std::thread::spawn(move || {
+            // SAFETY: as in hook_thread.
+            let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+            let mut msg = MSG::default();
+            // SAFETY: makes this thread's message queue before it's posted to.
+            let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+            let catcher = create_catcher();
+            // SAFETY: no preconditions.
+            let _ = made.send((catcher.is_some(), unsafe { GetCurrentThreadId() }));
+            // SAFETY: as in hook_thread.
+            unsafe {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+            if let Some(hwnd) = catcher {
+                CATCHER.store(0, Ordering::Release);
+                // SAFETY: the window this thread made.
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+        });
+        let (made, thread) = ready.recv().expect("the window thread starts");
+        assert!(made, "the window that catches scrolling is made");
+
+        // The mouse goes over and the cursor is held in the middle of the
+        // main screen, as `Flow` does it.
+        let screen = screen_at(0, 0);
+        let at = ((screen.left + screen.right) / 2, (screen.top + screen.bottom) / 2);
+        WHEEL_REST.store(0, Ordering::Relaxed);
+        ON_PHONE.store(true, Ordering::Release);
+        catch_scroll(Some(at));
+        let (under, process) = wait_for_ours(at, true);
+        // SAFETY: no preconditions.
+        assert_eq!(
+            process,
+            unsafe { GetCurrentProcessId() },
+            "the window under the held cursor is NectarLink's"
+        );
+        assert_eq!(under, CATCHER.load(Ordering::Acquire));
+
+        // A touchpad's small steps, sent where Windows sends them.
+        let target = HWND(under as *mut std::ffi::c_void);
+        for _ in 0..3 {
+            // SAFETY: a window of this process's, on a thread that pumps messages.
+            unsafe { SendMessageW(target, WM_MOUSEWHEEL, Some(WPARAM(40 << 16)), Some(LPARAM(0))) };
+        }
+        let got = rx.recv_timeout(Duration::from_secs(2));
+        assert!(matches!(got, Ok(Event::Wheel(1))), "three touchpad steps scroll the phone a notch");
+        let down = (-120i16 as u16 as usize) << 16;
+        // SAFETY: as above.
+        unsafe { SendMessageW(target, WM_MOUSEWHEEL, Some(WPARAM(down)), Some(LPARAM(0))) };
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Event::Wheel(-1))));
+
+        // The held cursor is hidden: asked about the cursor over it, the
+        // window sets none and says it has (#1329).
+        assert!(crate::settings::hide_cursor_on_phone(), "on by default");
+        let set_cursor = ((WM_MOUSEMOVE as usize) << 16) | HTCLIENT as usize;
+        // SAFETY: as above.
+        let answer = unsafe {
+            SendMessageW(
+                target,
+                WM_SETCURSOR,
+                Some(WPARAM(under as usize)),
+                Some(LPARAM(set_cursor as isize)),
+            )
+        };
+        assert_eq!(answer, LRESULT(1), "no cursor over the window while the mouse is on the phone");
+
+        // Back on the PC, the PC's own windows are under the cursor again.
+        ON_PHONE.store(false, Ordering::Release);
+        catch_scroll(None);
+        let (under, _) = wait_for_ours(at, false);
+        assert_ne!(under, CATCHER.load(Ordering::Acquire), "the window goes when the mouse comes back");
+
+        // SAFETY: ends the window thread's loop.
+        let _ = unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        pump.join().expect("the window thread ends");
+        *lock(&EVENTS) = None;
+    }
+}

@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Unix MP4 recording for mirrored phone screens and app windows.
+//!
+//! Video frames arrive as Annex-B H.264 access units and are muxed into an
+//! ISO-BMFF (`.mp4`) container (`ftyp` + `moov` + `mdat` with `avc1`/`avcC`
+//! sample entries) without re-encoding. When phone audio (16-bit PCM) is
+//! present, the recorded PCM track is encoded to AAC in-process via
+//! `libavcodec` (falling back to `ffmpeg` on `PATH` if `libavcodec` is
+//! unavailable) and muxed alongside the H.264 video stream.
+
+#![allow(unsafe_code)]
+
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Formats `<prefix> YYYY-MM-DD HH.MM.SS.<ext>` using the PC's local clock.
+pub fn local_timestamp_filename(prefix: &str, ext: &str) -> String {
+    let clean_ext = ext.trim_start_matches('.');
+    let (year, month, day, hour, min, sec) = local_ymdhms();
+    format!("{prefix} {year:04}-{month:02}-{day:02} {hour:02}.{min:02}.{sec:02}.{clean_ext}")
+}
+
+fn local_ymdhms() -> (i32, u32, u32, u32, u32, u32) {
+    // SAFETY: `libc::time` and `libc::localtime_r` are thread-safe POSIX functions
+    // called with stack-allocated `time_t` and `tm` structs.
+    unsafe {
+        let mut now: libc::time_t = 0;
+        libc::time(&raw mut now);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&raw const now, &raw mut tm).is_null() {
+            let year = tm.tm_year + 1900;
+            let month = (tm.tm_mon + 1).clamp(1, 12) as u32;
+            let day = tm.tm_mday.clamp(1, 31) as u32;
+            let hour = tm.tm_hour.clamp(0, 23) as u32;
+            let min = tm.tm_min.clamp(0, 59) as u32;
+            let sec = tm.tm_sec.clamp(0, 60) as u32;
+            return (year, month, day, hour, min, sec);
+        }
+    }
+
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = (rem / 3600) as u32;
+    let min = ((rem % 3600) / 60) as u32;
+    let sec = (rem % 60) as u32;
+    let (year, month, day) = civil_from_days(days as i64);
+    (year, month, day, hour, min, sec)
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year as i32, m, d)
+}
+
+// The children are named by path: macOS includes this file with
+// `#[path = "../linux/mp4.rs"]` (`mac/mod.rs`), which would otherwise look
+// for them next to it instead of in `mp4/`.
+#[path = "mp4/aac.rs"]
+mod aac;
+#[path = "mp4/annexb.rs"]
+mod annexb;
+#[path = "mp4/boxes.rs"]
+mod boxes;
+#[path = "mp4/recorder.rs"]
+mod recorder;
+
+use aac::*;
+pub use annexb::*;
+use boxes::*;
+pub use recorder::*;
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_gap_in_the_sound_is_filled_with_silence_and_jitter_is_not() {
+        // 10 ms packets at 48 kHz: 480 frames each.
+        assert_eq!(silence_gap_frames(1_000, 480, 11_000, 48_000), 0, "on time");
+        assert_eq!(silence_gap_frames(1_000, 480, 31_000, 48_000), 0, "within the slack");
+        assert_eq!(silence_gap_frames(1_000, 480, 2_011_000, 48_000), 96_000, "2 s of silence");
+        assert_eq!(silence_gap_frames(5_000, 0, 1_000, 48_000), 0, "a packet from before the start");
+        assert_eq!(
+            silence_gap_frames(0, 0, u64::MAX, 48_000),
+            3_600 * 48_000,
+            "never more than an hour at once"
+        );
+    }
+
+    #[test]
+    fn recorded_sound_keeps_its_place_across_silent_gaps() {
+        let dir = std::env::temp_dir().join(format!("nl-mp4-gap-{}", std::process::id()));
+        let mut rec = MirrorRecorder::new(dir.join("gap.mp4"), 64, 64, 30, Some((48_000, 2)));
+        let started = Instant::now();
+        rec.video_started = Some(started);
+        let packet = vec![1u8; 480 * 4];
+        rec.on_audio_at(started, 0, &packet).unwrap();
+        rec.on_audio_at(started, 10_000, &packet).unwrap();
+        // Half a second with nothing sent, then sound again.
+        rec.on_audio_at(started, 520_000, &packet).unwrap();
+        assert_eq!(rec.audio_frames, 480 * 2 + 24_000 + 480);
+        assert_eq!(rec.audio_pcm.len() as u64, rec.audio_frames * 4);
+        assert!(rec.audio_pcm[480 * 2 * 4..(480 * 2 + 24_000) * 4].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn sound_from_before_the_first_keyframe_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("nl-mp4-early-{}", std::process::id()));
+        let mut rec = MirrorRecorder::new(dir.join("early.mp4"), 64, 64, 30, Some((48_000, 2)));
+        rec.on_audio_at(Instant::now(), 0, &[1u8; 480 * 4]).unwrap();
+        assert_eq!(rec.audio_frames, 0);
+        assert!(rec.audio_pcm.is_empty());
+        assert_eq!(rec.audio_first_us, None);
+    }
+
+    #[test]
+    fn sound_that_starts_after_the_picture_starts_as_far_in() {
+        let dir = std::env::temp_dir().join(format!("nl-mp4-lead-{}", std::process::id()));
+        let mut rec = MirrorRecorder::new(dir.join("lead.mp4"), 64, 64, 30, Some((48_000, 2)));
+        let started = Instant::now();
+        rec.video_started = Some(started);
+        let packet = vec![1u8; 480 * 4];
+        // The phone was silent for the first 2 s of the recording.
+        let later = started + Duration::from_secs(2);
+        rec.on_audio_at(later, 7_000_000, &packet).unwrap();
+        assert_eq!(rec.audio_lead_frames, 96_000);
+        assert_eq!(rec.audio_pcm.len(), (96_000 + 480) * 4);
+        assert!(rec.audio_pcm[..96_000 * 4].iter().all(|&b| b == 0));
+        assert!(rec.audio_pcm[96_000 * 4..].iter().all(|&b| b == 1));
+        // Later packets keep their place from there.
+        rec.on_audio_at(later, 7_010_000, &packet).unwrap();
+        assert_eq!(rec.audio_pcm.len(), (96_000 + 960) * 4);
+    }
+
+    #[test]
+    fn a_jump_in_the_phone_clock_adds_no_more_silence_than_time_passed() {
+        let dir = std::env::temp_dir().join(format!("nl-mp4-jump-{}", std::process::id()));
+        let mut rec = MirrorRecorder::new(dir.join("jump.mp4"), 64, 64, 30, Some((48_000, 2)));
+        let started = Instant::now();
+        rec.video_started = Some(started);
+        let packet = vec![1u8; 480 * 4];
+        rec.on_audio_at(started, 0, &packet).unwrap();
+        for _ in 0..3 {
+            rec.on_audio_at(started + Duration::from_millis(100), u64::MAX / 2, &packet).unwrap();
+        }
+        // 1.1 s of room, plus the real packets.
+        assert!(rec.audio_frames <= 52_800 + 480 * 3, "{}", rec.audio_frames);
+        assert_eq!(rec.audio_pcm.len() as u64, rec.audio_frames * 4);
+    }
+
+    #[test]
+    fn chunk_offsets_past_4_gib_use_co64() {
+        let small = build_stco(1_000);
+        assert_eq!(&small[4..8], b"stco");
+        assert_eq!(small.len(), 20);
+        assert_eq!(&small[16..20], &1_000u32.to_be_bytes());
+        let wide = build_stco(5_000_000_000);
+        assert_eq!(&wide[4..8], b"co64");
+        assert_eq!(wide.len(), 24);
+        assert_eq!(&wide[16..24], &5_000_000_000u64.to_be_bytes());
+        assert_eq!(build_stco(u64::from(u32::MAX)).len(), 20);
+    }
+
+    #[test]
+    fn merge_sps_pps_updates_each_parameter_set_in_place() {
+        let mut buf = Vec::new();
+        let sps1 = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F];
+        let pps1 = [0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80];
+        merge_h264_sps_pps(&mut buf, &sps1);
+        assert_eq!(buf, sps1);
+
+        merge_h264_sps_pps(&mut buf, &pps1);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&sps1);
+        expected.extend_from_slice(&pps1);
+        assert_eq!(buf, expected);
+
+        // Updating PPS alone preserves existing SPS and replaces PPS.
+        let pps2 = [0x00, 0x00, 0x01, 0x68, 0xDE, 0xAD, 0xBE];
+        merge_h264_sps_pps(&mut buf, &pps2);
+        let mut expected2 = Vec::new();
+        expected2.extend_from_slice(&sps1);
+        expected2.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x68, 0xDE, 0xAD, 0xBE]);
+        assert_eq!(buf, expected2);
+
+        // Slice NAL without SPS/PPS leaves `buf` untouched.
+        let idr = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84];
+        merge_h264_sps_pps(&mut buf, &idr);
+        assert_eq!(buf, expected2);
+    }
+
+    #[test]
+    fn has_idr_slice_detects_keyframe_nal() {
+        let idr = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84];
+        let non_idr = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22];
+        assert!(has_idr_slice(&idr));
+        assert!(!has_idr_slice(&non_idr));
+    }
+
+    #[test]
+    fn is_parameter_only_ignores_slice_packets() {
+        let params =
+            [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80];
+        let with_slice =
+            [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84];
+        assert!(is_parameter_only(&params));
+        assert!(!is_parameter_only(&with_slice));
+        assert!(!is_parameter_only(&[]));
+    }
+
+    #[test]
+    fn local_timestamp_filename_has_expected_shape() {
+        let name = local_timestamp_filename("Recording", "mp4");
+        assert!(name.starts_with("Recording "), "unexpected filename: {name}");
+        assert!(name.ends_with(".mp4"), "unexpected filename: {name}");
+        // "Recording YYYY-MM-DD HH.MM.SS.mp4" -> length 33
+        assert_eq!(name.len(), "Recording 2026-10-16 19.40.00.mp4".len());
+    }
+
+    #[test]
+    fn recorder_writes_playable_mp4_from_synthetic_h264() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4_path = dir.path().join("synthetic.mp4");
+
+        let mut rec = MirrorRecorder::new(mp4_path.clone(), 320, 240, 30, None);
+        let sps_pps = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1F, 0xDA, 0x01, 0x40, 0x16, 0xEC, 0x04, 0x40, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+        ];
+        rec.on_packet(false, 0, &sps_pps).unwrap();
+
+        // Pre-keyframe P-slice is ignored until first keyframe arrives.
+        let p_slice = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24, 0x6C, 0x88];
+        rec.on_packet(false, 10_000, &p_slice).unwrap();
+
+        let mut idr = vec![0x00, 0x00, 0x00, 0x01, 0x65];
+        idr.extend_from_slice(&[0x88u8; 64]);
+        rec.on_packet(true, 33_333, &idr).unwrap();
+        rec.on_packet(false, 66_666, &p_slice).unwrap();
+        rec.on_packet(false, 100_000, &p_slice).unwrap();
+
+        let saved = rec.finish().unwrap();
+        assert_eq!(saved, mp4_path);
+        let bytes = fs::read(&saved).unwrap();
+        assert!(bytes.len() > 256, "unexpectedly small MP4: {} B", bytes.len());
+        assert_eq!(&bytes[4..8], b"ftyp");
+        assert!(contains_subslice(&bytes, b"moov"), "missing moov box");
+        assert!(contains_subslice(&bytes, b"mdat"), "missing mdat box");
+        assert!(contains_subslice(&bytes, b"avc1"), "missing avc1 sample entry");
+        assert!(contains_subslice(&bytes, b"avcC"), "missing avcC config box");
+    }
+
+    #[cfg(linux_ffmpeg_video)]
+    #[test]
+    fn recorder_muxes_aac_audio_track_without_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4_path = dir.path().join("synthetic_with_audio.mp4");
+
+        // 0.25 seconds of 48 kHz stereo s16le 440 Hz sine wave (12,000 stereo frames = 48,000 bytes).
+        let mut pcm_bytes = Vec::with_capacity(12_000 * 4);
+        for i in 0..12_000 {
+            let t = i as f32 / 48_000.0;
+            let s = ((t * 440.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16;
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let encoded = encode_pcm_to_aac(48_000, 2, &pcm_bytes)
+            .expect("in-process libavcodec AAC encoder should encode PCM");
+        assert_eq!(encoded.sample_rate, 48_000);
+        assert_eq!(encoded.channels, 2);
+        assert!(!encoded.frame_sizes.is_empty());
+        assert!(!encoded.payload.is_empty());
+
+        let mut rec = MirrorRecorder::new(mp4_path.clone(), 320, 240, 30, Some((48_000, 2)));
+        let sps_pps = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1F, 0xDA, 0x01, 0x40, 0x16, 0xEC, 0x04, 0x40, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+        ];
+        rec.on_packet(false, 0, &sps_pps).unwrap();
+        let mut idr = vec![0x00, 0x00, 0x00, 0x01, 0x65];
+        idr.extend_from_slice(&[0x88u8; 64]);
+        rec.on_packet(true, 33_333, &idr).unwrap();
+        rec.on_audio(0, &pcm_bytes).unwrap();
+
+        let saved = rec.finish().unwrap();
+        let bytes = fs::read(&saved).unwrap();
+        assert!(contains_subslice(&bytes, b"avc1"), "missing video avc1 sample entry");
+        assert!(contains_subslice(&bytes, b"mp4a"), "missing audio mp4a sample entry");
+        assert!(contains_subslice(&bytes, b"esds"), "missing audio esds descriptor box");
+        assert!(contains_subslice(&bytes, b"soun"), "missing soun handler box");
+    }
+}

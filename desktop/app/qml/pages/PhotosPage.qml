@@ -1,0 +1,1509 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import QtQuick
+import QtQuick.Dialogs
+import QtQuick.Layouts
+import app.nectarlink
+
+// Photos: the phone's gallery on the PC. Albums on the left, a virtualized
+// GridView of thumbnails grouped by day on the right, multi-select, Save (to
+// a chosen folder or Downloads\Nectarlink), Copy to clipboard, Open in the
+// Windows Photos app, and an in-app viewer with arrow-key navigation.
+// When the phone shares its storage, a Photos | Files switch heads the left
+// column, and Files shows the phone's folders (PhoneFilesPane, #761).
+Item {
+    id: page
+    property bool active: false
+    property string deviceId
+    property string deviceName
+
+    readonly property var albums: { try { return JSON.parse(Photos.albums) } catch (e) { return [] } }
+    readonly property var photosFeature: AppController.capsRevision >= 0 && page.deviceId.length > 0
+        ? AppController.featureState(page.deviceId, "files.recent_photos") : ({})
+    // The phone's files, a view of this page when the phone offers them; one
+    // that's offered but locked still shows, to say what unlocks it.
+    readonly property var filesFeature: AppController.capsRevision >= 0 && page.deviceId.length > 0
+        ? AppController.featureState(page.deviceId, "files.browse_phone") : ({})
+    readonly property bool filesOffered: filesFeature.state === "available" || filesFeature.state === "locked"
+        || filesFeature.state === "partial"
+    readonly property bool showingFiles: filesOffered && PhoneFiles.section === "files"
+    // The Photos shortcuts work only while the photos are shown.
+    readonly property bool photosActive: active && !showingFiles
+    readonly property var sections: [
+        { value: "photos", label: qsTr("Photos") },
+        { value: "files", label: qsTr("Files") }
+    ]
+    function showSection(value) {
+        if (value === "files") {
+            confirmDelete = false
+            confirmViewerDelete = false
+            viewerIndex = -1
+        }
+        PhoneFiles.section = value
+    }
+
+    // Multi-select state: map of itemId -> true, and ordered array of selected IDs.
+    property var selectedMap: ({})
+    property var selectedIds: []
+    // Delete asks once more: it reaches the phone's own gallery.
+    property int confirmDeleteTimeoutMs: 5000
+    property bool confirmDelete: false
+    onSelectedIdsChanged: confirmDelete = false
+    readonly property int selectedCount: selectedIds.length
+    readonly property string viewerDeletePrompt: qsTr("Press again to move it to the phone's trash")
+    readonly property string gridDeletePrompt: selectedCount > 1
+        ? qsTr("Press again to move them to the phone's trash")
+        : qsTr("Press again to move it to the phone's trash")
+    onConfirmDeleteChanged: {
+        if (confirmDelete) {
+            gridDeleteTimer.restart()
+            if (gridDeleteButton && typeof gridDeleteButton.Accessible.announce === "function")
+                gridDeleteButton.Accessible.announce(gridDeletePrompt)
+        } else {
+            gridDeleteTimer.stop()
+        }
+    }
+    Timer {
+        id: gridDeleteTimer
+        interval: page.confirmDeleteTimeoutMs
+        onTriggered: page.confirmDelete = false
+    }
+    readonly property int selectionLimit: Photos.selectionLimit()
+    property bool selectMode: false
+    property int lastClickedIndex: -1
+
+    // Box select (#587): a drag paints a box over the grid and selects what it
+    // covers, on top of what was selected already. Points are in the grid's
+    // content coordinates, so the box stays put while the grid scrolls.
+    property bool banding: false
+    property point bandFrom: Qt.point(0, 0)
+    property point bandTo: Qt.point(0, 0)
+    // Where the pointer is, in the grid's own coordinates (for scrolling at the edges).
+    property point bandPointer: Qt.point(0, 0)
+    property var bandBase: ({})
+
+    // In-app viewer index (-1 when closed).
+    property int viewerIndex: -1
+    // The photo the viewer shows: its row moves when the grid's columns change
+    // and the gaps between days with them.
+    property string viewerId: ""
+    property string lastClickedId: ""
+    Connections {
+        target: Photos
+        function onRevisionChanged() {
+            if (page.viewerId.length > 0) {
+                const row = Photos.rowOf(page.viewerId)
+                if (row < 0) {
+                    page.viewerIndex = -1
+                    page.viewerId = ""
+                } else if (row !== page.viewerIndex) {
+                    page.viewerIndex = row
+                }
+            }
+            if (page.lastClickedId.length > 0)
+                page.lastClickedIndex = Photos.rowOf(page.lastClickedId)
+        }
+        function onMoreChanged() { grid.maybeLoadOlder() }
+    }
+    onViewerIndexChanged: if (viewerIndex < 0) viewerId = ""
+    // The viewer's Delete asks once more too, for the photo it shows (#734).
+    property bool confirmViewerDelete: false
+    onViewerIdChanged: confirmViewerDelete = false
+    onConfirmViewerDeleteChanged: {
+        if (confirmViewerDelete) {
+            viewerDeleteTimer.restart()
+            if (viewerDeleteButton && typeof viewerDeleteButton.Accessible.announce === "function")
+                viewerDeleteButton.Accessible.announce(viewerDeletePrompt)
+        } else {
+            viewerDeleteTimer.stop()
+        }
+    }
+    Timer {
+        id: viewerDeleteTimer
+        interval: page.confirmDeleteTimeoutMs
+        onTriggered: page.confirmViewerDelete = false
+    }
+    readonly property var viewedItem: {
+        if (Photos.revision < 0 || viewerIndex < 0 || viewerIndex >= Photos.count)
+            return null
+        try { return JSON.parse(Photos.itemAt(viewerIndex)) } catch (e) { return null }
+    }
+
+    readonly property bool canTransfer: !Photos.saving
+        && (Photos.status === "ready" || (Photos.status === "loading" && Photos.count > 0))
+    readonly property var photoDownload: {
+        try {
+            const job = JSON.parse(Photos.downloadProgress)
+            return job && job.device === page.deviceId ? job : null
+        } catch (e) { return null }
+    }
+    readonly property bool fileClipboard: Qt.platform.os === "windows"
+    readonly property bool actionDialogOpen: moveSheet.opened || deleteSheet.opened
+        || photoMenu.opened
+    readonly property var actionIds: viewerIndex >= 0
+        ? (viewedItem ? [viewedItem.id] : []) : selectedIds
+    readonly property bool canCopySelection: selectedCount > 0
+        && (fileClipboard || (selectedCount === 1 && !singleSelectedIsVideo))
+
+    function canCopy(ids) {
+        if (ids.length === 0 || Photos.saving)
+            return false
+        return fileClipboard ? canTransfer : (ids.length === 1 && !ids[0].startsWith("video:"))
+    }
+
+    // The photos the menu acts on, and the phone they're on.
+    property var menuIds: []
+    property string menuPhone: ""
+    readonly property bool menuReady: menuPhone === page.deviceId && menuIds.length > 0 && !Photos.saving
+    readonly property bool menuConnected: menuReady && page.canTransfer
+
+    // Opens under `anchor` (from the keyboard), or at `x`, `y` in `source`
+    // (a right-click). The app's own menu: Qt's Controls need a style the
+    // Windows installer doesn't ship, and the page didn't load at all.
+    function showPhotoMenu(ids, anchor, source, x, y) {
+        if (ids.length === 0 || page.actionDialogOpen)
+            return
+        page.menuIds = ids.slice()
+        page.menuPhone = page.deviceId
+        const share = Qt.platform.os === "windows" || Qt.platform.os === "osx"
+        const entries = [
+            { key: "open", label: qsTr("Open"), icon: Icons.openExternal,
+              enabled: page.menuReady && page.menuIds.length === 1 },
+            { key: "copy", label: qsTr("Copy"), icon: Icons.copy,
+              enabled: page.menuReady && page.canCopy(page.menuIds), hint: copyShortcut.nativeText },
+            { separator: true },
+            { key: "save", label: qsTr("Save"), icon: Icons.download, enabled: page.menuConnected },
+            { key: "move", label: qsTr("Move"), icon: Icons.send, enabled: page.menuConnected },
+            { key: "saveToFolder", label: qsTr("Save to folder…"), icon: Icons.folder, enabled: page.menuConnected },
+            { key: "share", label: qsTr("Share"), icon: Icons.share, enabled: page.menuConnected && share },
+            { separator: true },
+            { key: "delete", label: qsTr("Delete"), icon: Icons.trash, danger: true, enabled: page.menuConnected }
+        ]
+        if (anchor)
+            photoMenu.openAt(anchor, 0, anchor.height, entries, true)
+        else
+            photoMenu.openAt(source || page, x || 0, y || 0, entries, false)
+    }
+    function viewerRotationTurns(ids) {
+        if (viewerIndex < 0 || !viewedItem || viewedItem.isVideo)
+            return 0
+        if (ids.length === 1 && ids[0] === viewedItem.id)
+            return stage.stageImage.rotationTurns
+        return 0
+    }
+    function savePhotoIds(ids, folderUrl, rotationTurns) {
+        const turns = rotationTurns !== undefined ? rotationTurns : viewerRotationTurns(ids)
+        if (turns !== 0 && ids.length === 1)
+            Photos.saveRotated(ids[0], folderUrl, turns)
+        else
+            Photos.saveItems(ids, folderUrl)
+    }
+    function copyPhotoIds(ids) {
+        const turns = viewerRotationTurns(ids)
+        if (turns !== 0 && ids.length === 1)
+            Photos.copyRotated(ids[0], turns)
+        else
+            Photos.copyItems(ids)
+    }
+
+    function photoMenuChosen(key) {
+        const ids = page.menuIds
+        switch (key) {
+        case "open": Photos.openItem(ids[0]); break
+        case "copy": page.copyPhotoIds(ids); break
+        case "save": page.savePhotoIds(ids, ""); break
+        case "move": moveSheet.ask(ids); break
+        case "saveToFolder": saveToFolderPicker.ask(ids); break
+        case "share": Photos.shareItems(ids); break
+        case "delete":
+            deleteSheet.ids = ids.slice()
+            deleteSheet.phone = page.menuPhone
+            deleteSheet.open()
+            break
+        }
+    }
+
+    // System image copy on other platforms only supports a single still.
+    readonly property bool singleSelectedIsVideo: {
+        if (selectedCount !== 1 || Photos.revision < 0) return false
+        const id = selectedIds[0]
+        return id.indexOf("video:") === 0
+    }
+
+    readonly property string currentAlbumName: {
+        if (Photos.album.length === 0) return qsTr("All photos")
+        for (let i = 0; i < albums.length; i++) {
+            if (albums[i].id === Photos.album) return albums[i].name
+        }
+        return qsTr("Album")
+    }
+
+    readonly property int totalPhotosCount: {
+        let sum = 0
+        for (let i = 0; i < albums.length; i++)
+            sum += (albums[i].count || 0)
+        return sum > 0 ? sum : Photos.photoCount
+    }
+
+    function sameDay(a, b) {
+        // By the calendar alone: a daylight-saving day has 25 hours.
+        if (!a || !b) return false
+        const da = new Date(a)
+        const db = new Date(b)
+        return da.getDate() === db.getDate()
+            && da.getMonth() === db.getMonth()
+            && da.getFullYear() === db.getFullYear()
+    }
+
+    function dayLabel(ms) {
+        if (!ms || ms <= 0) return ""
+        const date = new Date(ms)
+        const today = new Date()
+        const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1)
+        if (date.toDateString() === today.toDateString()) return qsTr("Today")
+        if (date.toDateString() === yesterday.toDateString()) return qsTr("Yesterday")
+        const locale = Qt.locale()
+        if (date.getFullYear() !== today.getFullYear())
+            return date.toLocaleDateString(locale, Locale.LongFormat)
+        const pattern = locale.dateFormat(Locale.LongFormat)
+            .replace(/\s*yyyy\s*(?:'年'|年)\s*|[,\s]+yyyy\b|\byyyy[,\s]+/g, "")
+        return date.toLocaleDateString(locale, pattern)
+    }
+
+    function shortDayLabel(ms) {
+        if (!ms || ms <= 0) return ""
+        const date = new Date(ms)
+        const today = new Date()
+        const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1)
+        if (date.toDateString() === today.toDateString()) return qsTr("Today")
+        if (date.toDateString() === yesterday.toDateString()) return qsTr("Yesterday")
+        const locale = Qt.locale()
+        let pattern = locale.dateFormat(Locale.LongFormat)
+            .replace(/dddd[,\s]*|[,\s]*dddd/g, "")
+            .replace(/MMMM/g, "MMM")
+        if (date.getFullYear() === today.getFullYear())
+            pattern = pattern.replace(/\s*yyyy\s*(?:'年'|年)\s*|[,\s]+yyyy\b|\byyyy[,\s]+/g, "")
+        return date.toLocaleDateString(locale, pattern)
+    }
+
+    function formatVideoDuration(ms) {
+        if (!ms || ms <= 0) return "0:00"
+        const totalSec = Math.max(1, Math.round(ms / 1000))
+        const h = Math.floor(totalSec / 3600)
+        const m = Math.floor((totalSec % 3600) / 60)
+        const s = totalSec % 60
+        if (h > 0)
+            return h + ":" + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0")
+        return m + ":" + String(s).padStart(2, "0")
+    }
+
+    function formatBytes(bytes) {
+        if (!bytes || bytes <= 0) return ""
+        if (bytes < 1024) return qsTr("%1 B").arg(Math.round(bytes))
+        const units = [qsTr("%1 KB"), qsTr("%1 MB"), qsTr("%1 GB"), qsTr("%1 TB")]
+        let value = bytes / 1024
+        let unit = 0
+        while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++ }
+        return units[unit].arg(unit === 0 ? Math.round(value) : (value < 10 ? Qt.locale().toString(value, "f", 1) : Math.round(value)))
+    }
+
+    function isSelected(id) {
+        return !!selectedMap[id]
+    }
+
+    function toggleSelect(id, index, shiftHeld) {
+        const next = Object.assign({}, selectedMap)
+        let taken = selectedCount
+        if (shiftHeld && lastClickedIndex >= 0 && index >= 0 && Photos.count > 0) {
+            const from = Math.min(lastClickedIndex, index)
+            const to = Math.max(lastClickedIndex, index)
+            for (let r = from; r <= to && taken < selectionLimit; r++) {
+                const rowId = Photos.idAt(r)
+                if (rowId.length > 0 && !next[rowId]) { next[rowId] = true; taken++ }
+            }
+        } else if (next[id]) {
+            delete next[id]
+        } else if (taken < selectionLimit) {
+            next[id] = true
+        }
+        if (index >= 0) {
+            lastClickedIndex = index
+            lastClickedId = Photos.idAt(index)
+        }
+        selectedMap = next
+        selectedIds = Object.keys(next)
+    }
+
+    // The loaded items from the same day as `row`. They sit together: the grid
+    // is in date order.
+    function dayIds(row) {
+        if (row < 0 || row >= Photos.count) return []
+        const day = new Date(Photos.dateAt(row)).toDateString()
+        const sameDay = (r) => new Date(Photos.dateAt(r)).toDateString() === day
+        let first = row
+        while (first > 0 && sameDay(first - 1)) first--
+        const ids = []
+        for (let r = first; r < Photos.count && ids.length < selectionLimit && sameDay(r); r++) {
+            const rowId = Photos.idAt(r)
+            if (rowId.length > 0) ids.push(rowId)
+        }
+        return ids
+    }
+
+    function dayAllSelected(row) {
+        const ids = dayIds(row)
+        return ids.length > 0 && ids.every(id => !!selectedMap[id])
+    }
+
+    // Selects a whole day (#388), or clears it when it's all selected already.
+    function toggleDay(row) {
+        const ids = dayIds(row)
+        if (ids.length === 0) return
+        const next = Object.assign({}, selectedMap)
+        const clear = ids.every(id => !!next[id])
+        let taken = selectedCount
+        for (const id of ids) {
+            if (clear) delete next[id]
+            else if (taken < selectionLimit && !next[id]) { next[id] = true; taken++ }
+        }
+        selectedMap = next
+        selectedIds = Object.keys(next)
+        selectMode = selectedIds.length > 0
+    }
+
+    function selectAllLoaded() {
+        const next = {}
+        // Day headers leave empty cells in the grid.
+        let taken = 0
+        for (let r = 0; r < Photos.count && taken < selectionLimit; r++) {
+            const rowId = Photos.idAt(r)
+            if (rowId.length > 0) { next[rowId] = true; taken++ }
+        }
+        selectedMap = next
+        selectedIds = Object.keys(next)
+        selectMode = true
+    }
+
+    function startBand(from) {
+        bandBase = Object.assign({}, selectedMap)
+        bandFrom = from
+        bandTo = from
+        banding = true
+        selectMode = true
+    }
+
+    function moveBand(pointer) {
+        bandPointer = pointer
+        bandTo = grid.mapToItem(grid.contentItem, pointer.x, pointer.y)
+        bandSelect()
+    }
+
+    function bandSelect() {
+        const columns = grid.columns
+        const w = grid.cellWidth
+        const h = grid.cellHeight
+        if (columns <= 0 || w <= 0 || h <= 0) return
+        // Mirrored, GridView puts the first column at the right: the column
+        // under x counts from there, as GridView itself places them.
+        const left = Math.floor(Math.min(bandFrom.x, bandTo.x) / w)
+        const right = Math.floor(Math.max(bandFrom.x, bandTo.x) / w)
+        const last = Math.floor(grid.width / w) - 1
+        const c1 = Math.max(0, grid.LayoutMirroring.enabled ? last - right : left)
+        const c2 = Math.min(columns - 1, grid.LayoutMirroring.enabled ? last - left : right)
+        const r1 = Math.max(0, Math.floor(Math.min(bandFrom.y, bandTo.y) / h))
+        const r2 = Math.floor(Math.max(bandFrom.y, bandTo.y) / h)
+        const next = Object.assign({}, bandBase)
+        let taken = Object.keys(next).length
+        for (let r = r1; r <= r2 && r * columns < Photos.count && taken < selectionLimit; r++) {
+            for (let c = c1; c <= c2 && taken < selectionLimit; c++) {
+                const i = r * columns + c
+                if (i >= Photos.count) break
+                const id = Photos.idAt(i)
+                if (id.length > 0 && !next[id]) { next[id] = true; taken++ }
+            }
+        }
+        selectedMap = next
+        selectedIds = Object.keys(next)
+    }
+
+    function endBand() {
+        banding = false
+        bandBase = ({})
+    }
+
+    function clearSelection() {
+        selectedMap = ({})
+        selectedIds = []
+        selectMode = false
+        lastClickedIndex = -1
+        lastClickedId = ""
+    }
+
+    function openViewer(index) {
+        if (index < 0 || index >= Photos.count) return
+        viewerIndex = index
+        viewerId = Photos.idAt(index)
+        try {
+            const item = JSON.parse(Photos.itemAt(index))
+            if (item && !item.isVideo) {
+                Photos.ensureShown(item.id)
+            }
+        } catch (e) {}
+        if (Photos.step(index, 6) < 0 && Photos.more) {
+            Photos.loadOlder()
+        }
+    }
+
+    // The photo `delta` photos away, past the gaps between days.
+    function viewerStep(delta) {
+        return Photos.revision >= 0 && viewerIndex >= 0 ? Photos.step(viewerIndex, delta) : -1
+    }
+
+    function stepViewer(delta) {
+        const next = viewerStep(delta)
+        if (next >= 0) {
+            openViewer(next)
+        }
+    }
+
+    // The viewer's Delete: the first press asks, the next moves the photo to
+    // the phone's trash, as the grid's does. The viewer goes on to the next
+    // photo (the one before at the end), or closes on the last one.
+    function deleteViewed() {
+        if (!viewedItem || Photos.saving)
+            return
+        if (!confirmViewerDelete) {
+            confirmViewerDelete = true
+            return
+        }
+        const id = viewedItem.id
+        let next = viewerStep(1)
+        if (next < 0)
+            next = viewerStep(-1)
+        if (selectedMap[id]) {
+            const map = Object.assign({}, selectedMap)
+            delete map[id]
+            selectedMap = map
+            selectedIds = selectedIds.filter(s => s !== id)
+        }
+        Photos.deleteItems([id])
+        if (next >= 0)
+            openViewer(next)
+        else
+            viewerIndex = -1
+    }
+
+    // The gallery loads while it's shown: the Files view lists nothing from it.
+    function load() {
+        if (active && deviceId.length > 0 && !showingFiles)
+            Photos.open(deviceId)
+    }
+    onShowingFilesChanged: load()
+
+    onActiveChanged: {
+        if (active) {
+            load()
+        } else {
+            confirmDelete = false
+            confirmViewerDelete = false
+        }
+    }
+    Component.onCompleted: load()
+    onDeviceIdChanged: {
+        clearSelection()
+        viewerIndex = -1
+        load()
+    }
+
+    visible: active
+
+    // Disarm a pending delete prompt if the user presses another key.
+    Keys.onPressed: (event) => {
+        event.accepted = false
+        if (!confirmViewerDelete && !confirmDelete)
+            return
+        if (event.key === Qt.Key_Delete
+            || event.key === Qt.Key_Shift
+            || event.key === Qt.Key_Control
+            || event.key === Qt.Key_Alt
+            || event.key === Qt.Key_Meta
+            || event.key === Qt.Key_Tab
+            || event.key === Qt.Key_Backtab) {
+            return
+        }
+        confirmViewerDelete = false
+        confirmDelete = false
+    }
+
+    component PhotoActions: Flow {
+        spacing: 8
+        height: implicitHeight
+        readonly property real naturalWidth: {
+            const actions = children.filter(action => action.visible)
+            return actions.reduce((total, action) => total + action.width, 0)
+                + Math.max(0, actions.length - 1) * spacing
+        }
+    }
+
+    // Keyboard shortcuts for viewer navigation and selection.
+    Shortcut {
+        sequence: "Left"
+        enabled: page.photosActive && page.viewerStep(-1) >= 0
+        onActivated: page.stepViewer(-1)
+    }
+    Shortcut {
+        sequence: "Right"
+        enabled: page.photosActive && page.viewerStep(1) >= 0
+        onActivated: page.stepViewer(1)
+    }
+    Shortcut {
+        sequence: "Esc"
+        enabled: page.photosActive && !page.actionDialogOpen
+            && !ModalStack.top(page.Window.window)
+            && (page.viewerIndex >= 0 || page.selectedCount > 0 || page.selectMode)
+        onActivated: {
+            if (page.viewerIndex >= 0) {
+                if (page.confirmViewerDelete)
+                    page.confirmViewerDelete = false
+                else
+                    page.viewerIndex = -1
+            } else if (page.confirmDelete) {
+                page.confirmDelete = false
+            } else {
+                page.clearSelection()
+            }
+        }
+    }
+    Shortcut {
+        sequences: [StandardKey.Delete]
+        enabled: page.photosActive && viewer.opened && !Photos.saving
+        onActivated: page.deleteViewed()
+    }
+    Shortcut {
+        id: copyShortcut
+        sequences: [StandardKey.Copy]
+        enabled: page.photosActive && !page.actionDialogOpen && page.canCopy(page.actionIds)
+        onActivated: {
+            page.confirmDelete = false
+            page.confirmViewerDelete = false
+            page.copyPhotoIds(page.actionIds)
+        }
+    }
+    Shortcut {
+        id: rotateLeftShortcut
+        sequences: ["Ctrl+L", "["]
+        enabled: page.photosActive && viewer.opened && stage.zoomable
+            && !page.actionDialogOpen && !ModalStack.top(page.Window.window)
+        onActivated: {
+            page.confirmViewerDelete = false
+            stage.stageImage.rotateLeft()
+        }
+    }
+    Shortcut {
+        id: rotateRightShortcut
+        sequences: ["Ctrl+R", "]"]
+        enabled: page.photosActive && viewer.opened && stage.zoomable
+            && !page.actionDialogOpen && !ModalStack.top(page.Window.window)
+        onActivated: {
+            page.confirmViewerDelete = false
+            stage.stageImage.rotateRight()
+        }
+    }
+    Shortcut {
+        sequence: "Shift+F10"
+        enabled: page.photosActive && page.actionIds.length > 0 && !page.actionDialogOpen
+        onActivated: page.showPhotoMenu(page.actionIds,
+                                       page.viewerIndex >= 0 ? viewerBar : toolbar)
+    }
+
+    PhotosDeleteSheet {
+        id: deleteSheet
+        page: page
+    }
+
+    // The page's objects the grid's delegate needs, under names it doesn't
+    // shadow: a delegate is a component of its own, so `page: page` inside it
+    // would find its own required `page` property before the page's id.
+    QtObject {
+        id: delegateRefs
+        readonly property Item pageItem: page
+        readonly property GridView photoGrid: grid
+    }
+
+    FolderDialog {
+        id: defaultFolderPicker
+        title: qsTr("Choose default folder for saved photos")
+        onAccepted: Photos.chooseSaveFolder(selectedFolder.toString())
+    }
+
+    FolderDialog {
+        id: saveToFolderPicker
+        property var pendingIds: []
+        property string phone: ""
+        property int pendingRotationTurns: 0
+        function ask(ids) {
+            pendingIds = ids.slice()
+            phone = page.deviceId
+            pendingRotationTurns = page.viewerRotationTurns(pendingIds)
+            open()
+        }
+        title: qsTr("Save to folder")
+        onAccepted: {
+            if (pendingIds.length > 0 && phone === page.deviceId) {
+                page.savePhotoIds(pendingIds, selectedFolder.toString(), pendingRotationTurns)
+                if (page.viewerIndex < 0)
+                    page.clearSelection()
+            }
+        }
+    }
+
+    PhotosMoveSheet {
+        id: moveSheet
+        page: page
+    }
+
+    readonly property bool phoneOffline: page.deviceId.length === 0
+        || (Photos.status === "offline" && Photos.count === 0 && page.albums.length === 0)
+
+    // ---- No phone paired, or phone offline with nothing cached ----
+    Column {
+        anchors.centerIn: parent
+        width: Math.min(parent.width - Theme.contentPadding * 2, 420)
+        spacing: 12
+        visible: page.phoneOffline && !page.showingFiles
+        Icon {
+            anchors.horizontalCenter: parent.horizontalCenter
+            size: 40
+            name: Icons.photo
+            stroke: 1.5
+            color: Theme.surfaceContentVariant
+        }
+        Txt {
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            role: "title"
+            text: page.deviceId.length === 0 ? qsTr("Photos")
+                : qsTr("%1 isn't connected").arg(page.deviceName)
+        }
+        Txt {
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            role: "body"
+            muted: true
+            text: page.deviceId.length === 0
+                ? qsTr("Pair your phone to browse photos and albums.")
+                : qsTr("Connect %1 to view photos.").arg(page.deviceName)
+        }
+    }
+
+    // ---- Left pane: Albums list ----
+    Item {
+        id: albumPane
+        anchors.left: parent.left
+        visible: !page.phoneOffline && !page.showingFiles
+        width: page.width < 760 ? 200 : 248
+        height: parent.height
+
+        Item {
+            id: albumHeader
+            width: parent.width
+            height: 56
+            Txt {
+                anchors.left: parent.left
+                anchors.leftMargin: 18
+                anchors.verticalCenter: parent.verticalCenter
+                visible: !page.filesOffered
+                role: "label"
+                muted: true
+                text: qsTr("Albums")
+            }
+            Segmented {
+                objectName: "photosSections"
+                anchors.left: parent.left
+                anchors.leftMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                visible: page.filesOffered
+                options: page.sections
+                value: "photos"
+                onPicked: (value) => page.showSection(value)
+            }
+            IconButton {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                iconPath: Icons.refresh
+                label: qsTr("Refresh")
+                enabled: Photos.status !== "loading"
+                onClicked: Photos.refresh()
+            }
+        }
+
+        ScrollRail { flick: albumsFlick }
+        Flickable {
+            id: albumsFlick
+            anchors.top: albumHeader.bottom
+            anchors.bottom: parent.bottom
+            width: parent.width
+            contentHeight: albumCol.height + 16
+            boundsBehavior: Flickable.StopAtBounds
+            clip: true
+
+            Column {
+                id: albumCol
+                width: parent.width
+                spacing: 2
+
+                AlbumRow {
+                    width: albumCol.width
+                    albumId: ""
+                    title: qsTr("All photos")
+                    count: page.totalPhotosCount
+                    thumbUrl: page.albums.length > 0 ? (page.albums[0].thumb || "") : ""
+                    selected: Photos.album === ""
+                    onClicked: {
+                        page.clearSelection()
+                        page.viewerIndex = -1
+                        Photos.selectAlbum("")
+                    }
+                }
+
+                Repeater {
+                    model: page.albums
+                    delegate: AlbumRow {
+                        required property var modelData
+                        width: albumCol.width
+                        albumId: modelData.id
+                        title: modelData.name
+                        count: modelData.count || 0
+                        thumbUrl: modelData.thumb || ""
+                        selected: Photos.album === modelData.id
+                        onClicked: {
+                            page.clearSelection()
+                            page.viewerIndex = -1
+                            Photos.selectAlbum(modelData.id)
+                        }
+                    }
+                }
+            }
+        }
+
+        Divider { anchors.right: parent.right; width: 1; height: parent.height }
+    }
+
+    // ---- Right pane: Toolbar + Virtualized GridView ----
+    Item {
+        id: gridPane
+        visible: !page.phoneOffline && !page.showingFiles
+        anchors.left: albumPane.right
+        anchors.right: parent.right
+        height: parent.height
+        readonly property bool compactBar: width < 540
+
+        // Top toolbar: album info OR multi-select actions.
+        Item {
+            id: toolbar
+            width: parent.width
+            readonly property bool stackSelection: selectionActions.visible
+                && selectionInfo.implicitWidth + selectionActions.naturalWidth + 36 > width
+            height: stackSelection ? 48 + selectionActions.height : 56
+
+            // Normal mode header (no selection active).
+            Row {
+                id: normalLeftRow
+                anchors.left: parent.left
+                anchors.leftMargin: 20
+                anchors.right: normalRightRow.visible ? normalRightRow.left : parent.right
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 10
+                visible: page.selectedCount === 0 && !page.selectMode
+                clip: true
+
+                Txt {
+                    anchors.verticalCenter: parent.verticalCenter
+                    role: "title"
+                    size: 16
+                    elide: Text.ElideRight
+                    text: page.currentAlbumName
+                }
+                Txt {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: Photos.photoCount > 0
+                    role: "caption"
+                    muted: true
+                    text: Photos.more
+                        ? qsTr("%1+ items").arg(Photos.photoCount)
+                        : (Photos.photoCount === 1 ? qsTr("1 item") : qsTr("%1 items").arg(Photos.photoCount))
+                }
+            }
+
+            PhotosToolbarActions {
+                id: normalRightRow
+                anchors.right: parent.right
+                anchors.rightMargin: 16
+                page: page
+                gridPane: gridPane
+                defaultFolderPicker: defaultFolderPicker
+            }
+
+            // Selection mode toolbar.
+            Row {
+                id: selectionInfo
+                anchors.left: parent.left
+                anchors.leftMargin: 12
+                anchors.right: toolbar.stackSelection ? parent.right : selectionActions.left
+                anchors.rightMargin: 8
+                y: toolbar.stackSelection ? 6 : (toolbar.height - height) / 2
+                clip: true
+                spacing: 8
+                visible: page.selectedCount > 0 || page.selectMode
+
+                IconButton {
+                    anchors.verticalCenter: parent.verticalCenter
+                    iconPath: Icons.close
+                    label: qsTr("Cancel selection")
+                    onClicked: page.clearSelection()
+                }
+                Txt {
+                    anchors.verticalCenter: parent.verticalCenter
+                    role: "title"
+                    size: 15
+                    text: page.selectedCount > 0
+                        ? (page.selectedCount === page.selectionLimit
+                            ? qsTr("%1 selected · limit reached").arg(page.selectionLimit)
+                            : qsTr("%1 selected").arg(page.selectedCount))
+                        : (gridPane.compactBar ? qsTr("Select items") : qsTr("Click items to select"))
+                }
+                Button {
+                    anchors.verticalCenter: parent.verticalCenter
+                    variant: "text"
+                    size: "sm"
+                    text: Photos.photoCount >= page.selectionLimit
+                        ? qsTr("Select first %1").arg(page.selectionLimit)
+                        : Photos.more ? qsTr("Select loaded (%1)").arg(Photos.photoCount) : qsTr("Select all")
+                    onClicked: page.selectAllLoaded()
+                }
+            }
+
+            PhotoActions {
+                id: selectionActions
+                anchors.right: parent.right
+                anchors.rightMargin: 16
+                width: Math.min(naturalWidth, toolbar.width - 28)
+                y: toolbar.stackSelection ? toolbar.height - height - 8 : (toolbar.height - height) / 2
+                visible: page.selectedCount > 0 || page.selectMode
+
+                Button {
+                    visible: page.canCopySelection
+                    variant: "tonal"
+                    size: "sm"
+                    iconPath: Icons.copy
+                    text: qsTr("Copy")
+                    enabled: page.canCopy(page.selectedIds)
+                    onClicked: {
+                        page.confirmDelete = false
+                        Photos.copyItems(page.selectedIds)
+                    }
+                }
+
+                Button {
+                    visible: page.selectedCount === 1
+                    variant: "tonal"
+                    size: "sm"
+                    iconPath: Icons.openExternal
+                    text: qsTr("Open")
+                    enabled: !Photos.saving
+                    onClicked: {
+                        page.confirmDelete = false
+                        Photos.openItem(page.selectedIds[0])
+                    }
+                }
+
+                Button {
+                    variant: "fill"
+                    size: "sm"
+                    iconPath: Icons.download
+                    busy: Photos.saving
+                    enabled: page.selectedCount > 0 && page.canTransfer
+                    text: page.selectedCount > 1
+                        ? qsTr("Save (%1)").arg(page.selectedCount)
+                        : qsTr("Save")
+                    onClicked: {
+                        Photos.saveItems(page.selectedIds, "")
+                        page.clearSelection()
+                    }
+                }
+
+                Button {
+                    visible: page.selectedCount > 0
+                    variant: "fill"
+                    size: "sm"
+                    iconPath: Icons.send
+                    text: qsTr("Move")
+                    enabled: page.canTransfer
+                    onClicked: moveSheet.ask(page.selectedIds)
+                }
+
+                Button {
+                    visible: page.selectedCount > 0 && (Qt.platform.os === "windows" || Qt.platform.os === "osx")
+                    variant: "tonal"
+                    size: "sm"
+                    iconPath: Icons.share
+                    text: qsTr("Share")
+                    enabled: !Photos.saving
+                    onClicked: Photos.shareItems(page.selectedIds)
+                }
+
+                Button {
+                    visible: page.selectedCount > 0
+                    // As in the viewer and Files: it fills only when it asks.
+                    variant: page.confirmDelete ? "fill" : "tonal"
+                    id: gridDeleteButton
+                    objectName: "gridDelete"
+                    size: "sm"
+                    iconPath: Icons.trash
+                    text: page.confirmDelete ? qsTr("Move to the phone's trash?") : qsTr("Delete")
+                    Accessible.description: page.confirmDelete ? page.gridDeletePrompt : ""
+                    enabled: !Photos.saving
+                    onClicked: {
+                        if (!page.confirmDelete) {
+                            page.confirmDelete = true
+                            return
+                        }
+                        Photos.deleteItems(page.selectedIds)
+                        page.clearSelection()
+                    }
+                }
+
+                // Save to folder and the rest of the photo menu (#1104).
+                ToolbarIconButton {
+                    id: gridMore
+                    objectName: "gridMore"
+                    visible: page.selectedCount > 0
+                    iconPath: Icons.more
+                    label: qsTr("More")
+                    onClicked: {
+                        page.confirmDelete = false
+                        page.showPhotoMenu(page.selectedIds, gridMore)
+                    }
+                }
+            }
+
+            Divider { anchors.bottom: parent.bottom; width: parent.width }
+        }
+
+        // Content area below toolbar.
+        Item {
+            id: gridContainer
+            anchors.top: toolbar.bottom
+            anchors.bottom: parent.bottom
+            width: parent.width
+
+            Spinner {
+                anchors.centerIn: parent
+                visible: Photos.status === "loading" && Photos.count === 0
+            }
+
+            // Permission / toggle / error state.
+            Column {
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 48, 400)
+                spacing: 10
+                visible: Photos.count === 0 && Photos.status !== "loading" && Photos.status !== "ready"
+                Icon {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    size: 40
+                    name: Icons.photo
+                    stroke: 1.5
+                    color: Theme.surfaceContentVariant
+                }
+                Txt {
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    role: "title"
+                    size: 16
+                    text: Photos.status === "off" ? qsTr("Photos are off for %1").arg(page.deviceName)
+                        : Photos.status === "unsupported" ? qsTr("Allow photos on %1").arg(page.deviceName)
+                        : Photos.status === "offline" ? qsTr("%1 isn't connected").arg(page.deviceName)
+                        : qsTr("Couldn't load photos")
+                }
+                Txt {
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    role: "bodySmall"
+                    muted: true
+                    text: Photos.status === "off"
+                        ? qsTr("Enable Photos in Settings.")
+                        : Photos.status === "unsupported"
+                          ? qsTr("Grant photos permission on %1.").arg(page.deviceName)
+                          : Photos.status === "offline"
+                            ? qsTr("Connect %1 to view photos.").arg(page.deviceName)
+                            : qsTr("Unable to load photos.")
+                }
+                LockChip {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: label.length > 0
+                    feature: page.photosFeature
+                }
+                Button {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: Photos.status === "failed"
+                    variant: "tonal"
+                    size: "sm"
+                    text: qsTr("Try again")
+                    onClicked: Photos.refresh()
+                }
+            }
+
+            // Empty album / library state.
+            Column {
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 48, 360)
+                spacing: 8
+                visible: Photos.status === "ready" && Photos.count === 0
+                Icon {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    size: 40
+                    name: Icons.photo
+                    stroke: 1.5
+                    color: Theme.surfaceContentVariant
+                }
+                Txt {
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    role: "title"
+                    size: 15
+                    text: qsTr("No photos or videos")
+                }
+            }
+
+            // Virtualized thumbnail grid grouped by day.
+            // Drag it to a date: the day at the top shows beside it.
+            ScrollRail { flick: grid; label: grid.stickyDay; wheel: false }
+            WheelScroll {
+                flick: grid
+                notch: Math.max(132, grid.cellHeight * 0.85)
+                maxAdvance: Math.max(grid.cellHeight * 2, grid.height * 0.75)
+            }
+            GridView {
+                id: grid
+                objectName: "photosGrid"
+                anchors.fill: parent
+                anchors.leftMargin: 16
+                anchors.rightMargin: 8
+                topMargin: 44
+                bottomMargin: 24
+                visible: Photos.count > 0
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                reuseItems: true
+                cacheBuffer: Math.max(0, height)
+                readonly property int columns: Math.max(2, Math.floor((width - 8) / 164))
+                cellWidth: Math.floor((width - 8) / columns)
+                cellHeight: cellWidth
+                model: Photos
+                // Each day starts a row of its own (#388).
+                onColumnsChanged: Photos.setColumns(columns)
+                Component.onCompleted: Photos.setColumns(columns)
+
+                function maybeLoadOlder() {
+                    if (!Photos.more || Photos.loadingOlder || count <= 0 || Photos.status !== "ready" || height <= 0)
+                        return
+                    const nearBottom = atYEnd
+                        || contentHeight <= height
+                        || contentY + height >= originY + contentHeight + bottomMargin - cellHeight * 2
+                    if (nearBottom)
+                        Photos.loadOlder()
+                }
+
+                onAtYEndChanged: maybeLoadOlder()
+                onContentYChanged: maybeLoadOlder()
+                onContentHeightChanged: maybeLoadOlder()
+                onHeightChanged: maybeLoadOlder()
+
+                // Current top-visible item's day label, shown in the sticky day banner.
+                readonly property int topVisibleRow: Math.max(
+                    0,
+                    Math.floor(Math.max(0, contentY + 20) / Math.max(1, cellHeight)) * columns
+                )
+                readonly property int stickyRow: Photos.count > 0 ? Math.min(topVisibleRow, Photos.count - 1) : -1
+                readonly property string stickyDay: {
+                    if (Photos.revision < 0 || stickyRow < 0) return ""
+                    const ms = Photos.dateAt(stickyRow)
+                    return ms > 0 ? page.dayLabel(ms) : ""
+                }
+
+                delegate: PhotoTile {
+                    page: delegateRefs.pageItem
+                    grid: delegateRefs.photoGrid
+                    width: grid.cellWidth
+                    height: grid.cellHeight
+                }
+
+                footer: Item {
+                    width: grid.width
+                    height: Photos.loadingOlder ? 52 : 0
+                    Spinner {
+                        anchors.centerIn: parent
+                        visible: Photos.loadingOlder
+                    }
+                }
+            }
+
+            // The box being dragged out (#587), drawn in the grid's content so it scrolls with it.
+            Rectangle {
+                parent: grid.contentItem
+                z: 5
+                visible: page.banding
+                x: Math.min(page.bandFrom.x, page.bandTo.x)
+                y: Math.min(page.bandFrom.y, page.bandTo.y)
+                width: Math.abs(page.bandTo.x - page.bandFrom.x)
+                height: Math.abs(page.bandTo.y - page.bandFrom.y)
+                radius: 4
+                color: Qt.rgba(Theme.primary.r, Theme.primary.g, Theme.primary.b, 0.14)
+                border.width: 1
+                border.color: Theme.primary
+            }
+
+            // Scrolls while the box is dragged to the top or bottom edge.
+            Timer {
+                interval: 16
+                repeat: true
+                running: page.banding
+                onTriggered: {
+                    const edge = 48
+                    const y = page.bandPointer.y
+                    let step = 0
+                    if (y < grid.topMargin + edge) step = -Math.min(edge, grid.topMargin + edge - y) / 2
+                    else if (y > grid.height - edge) step = Math.min(edge, y - (grid.height - edge)) / 2
+                    if (step === 0) return
+                    const top = grid.originY - grid.topMargin
+                    const bottom = Math.max(top, grid.originY + grid.contentHeight + grid.bottomMargin - grid.height)
+                    grid.contentY = Math.max(top, Math.min(bottom, grid.contentY + step))
+                    page.moveBand(page.bandPointer)
+                }
+            }
+
+            // Sticky day group banner at the top of the grid.
+            Rectangle {
+                anchors.top: parent.top
+                anchors.topMargin: 8
+                anchors.left: parent.left
+                anchors.leftMargin: 20
+                id: dayBanner
+                // Clicking the day selects all of it, or clears it again (#388).
+                readonly property bool allSelected: page.selectedCount > 0 && grid.stickyRow >= 0
+                    && Photos.revision >= 0 && page.dayAllSelected(grid.stickyRow)
+                visible: Photos.count > 0 && grid.stickyDay.length > 0
+                height: 28
+                width: dayCheck.width + 6 + stickyDayTxt.implicitWidth + 24
+                radius: Theme.pill(height)
+                color: allSelected
+                    ? Theme.secondaryContainer
+                    : Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b,
+                              dayArea.containsMouse ? 1 : 0.92)
+                border.width: Theme.graphite || Theme.focusVisible(dayBanner) ? 1 : 0
+                border.color: Theme.focusVisible(dayBanner) ? Theme.primary : Theme.outlineVariant
+                activeFocusOnTab: visible
+                Accessible.role: Accessible.CheckBox
+                Accessible.name: grid.stickyDay
+                Accessible.checkable: true
+                Accessible.checked: allSelected
+                Accessible.onPressAction: page.toggleDay(grid.stickyRow)
+                Keys.onSpacePressed: page.toggleDay(grid.stickyRow)
+                Keys.onReturnPressed: page.toggleDay(grid.stickyRow)
+
+                Rectangle {
+                    id: dayCheck
+                    anchors.left: parent.left
+                    anchors.leftMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 14
+                    height: 14
+                    radius: 7
+                    color: dayBanner.allSelected ? Theme.primary : "transparent"
+                    border.width: dayBanner.allSelected ? 0 : 1.5
+                    border.color: Theme.surfaceContentVariant
+                    Icon {
+                        anchors.centerIn: parent
+                        visible: dayBanner.allSelected
+                        name: Icons.check
+                        stroke: 3
+                        size: 12
+                        color: Theme.primaryContent
+                    }
+                }
+                Txt {
+                    id: stickyDayTxt
+                    anchors.left: dayCheck.right
+                    anchors.leftMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    role: "label"
+                    size: 12
+                    text: grid.stickyDay
+                    color: dayBanner.allSelected ? Theme.secondaryContainerContent : Theme.surfaceContent
+                }
+                MouseArea {
+                    id: dayArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: page.toggleDay(grid.stickyRow)
+                }
+            }
+        }
+    }
+
+    PhotosTransferCard {
+        id: transferCard
+        page: page
+    }
+
+    // ---- In-app Photo & Video Viewer Overlay ----
+    Rectangle {
+        id: viewer
+        readonly property bool opened: page.viewerIndex >= 0 && page.viewedItem !== null
+        anchors.fill: parent
+        visible: opacity > 0
+        opacity: opened ? 1.0 : 0.0
+        scale: opened || Theme.reduceMotion ? 1.0 : 0.96
+        Behavior on opacity { enabled: !Theme.reduceMotion; NumberAnimation { duration: Theme.fadeFast; easing.type: Easing.OutCubic } }
+        Behavior on scale { enabled: !Theme.reduceMotion; NumberAnimation { duration: Theme.fadeFast; easing.type: Easing.OutCubic } }
+        color: Theme.surface
+        z: 10
+
+        // Absorb background clicks, hover, and wheel events so they do not
+        // pass through to the album sidebar or photo grid underneath.
+        MouseArea {
+            anchors.fill: parent
+            enabled: viewer.opened
+            acceptedButtons: Qt.AllButtons
+            hoverEnabled: true
+            onClicked: page.confirmViewerDelete = false
+            onWheel: (wheel) => wheel.accepted = true
+        }
+
+        // Viewer top bar.
+        Item {
+            id: viewerBar
+            width: parent.width
+            height: Math.max(60, viewerActions.height + 16)
+
+            IconButton {
+                id: closeViewerBtn
+                anchors.left: parent.left
+                anchors.leftMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                iconPath: Icons.back
+                label: qsTr("Back to gallery")
+                onClicked: page.viewerIndex = -1
+            }
+
+            Column {
+                anchors.left: closeViewerBtn.right
+                anchors.leftMargin: 12
+                anchors.right: viewerActions.left
+                anchors.rightMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 2
+                Txt {
+                    width: parent.width
+                    role: "title"
+                    size: 15
+                    elide: Text.ElideMiddle
+                    text: page.viewedItem ? page.viewedItem.name : ""
+                }
+                Txt {
+                    width: parent.width
+                    role: "caption"
+                    muted: true
+                    elide: Text.ElideRight
+                    text: {
+                        if (!page.viewedItem) return ""
+                        const parts = []
+                        parts.push(Photos.ordinal(page.viewerIndex) + " / " + Photos.photoCount)
+                        if (page.viewedItem.date > 0) {
+                            const d = new Date(page.viewedItem.date)
+                            parts.push(page.dayLabel(page.viewedItem.date) + " " + d.toLocaleTimeString(Qt.locale(), Locale.ShortFormat))
+                        }
+                        if (page.viewedItem.width > 0 && page.viewedItem.height > 0)
+                            parts.push(page.viewedItem.width + " × " + page.viewedItem.height)
+                        if (page.viewedItem.size > 0)
+                            parts.push(page.formatBytes(page.viewedItem.size))
+                        return parts.join(" · ")
+                    }
+                }
+            }
+
+            PhotoActions {
+                id: viewerActions
+                anchors.right: parent.right
+                anchors.rightMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(naturalWidth, viewerBar.width - 132)
+
+                ToolbarIconButton {
+                    id: viewerRotateLeft
+                    objectName: "viewerRotateLeft"
+                    visible: stage.zoomable
+                    iconPath: Icons.rotateLeft
+                    label: qsTr("Rotate left")
+                    onClicked: {
+                        page.confirmViewerDelete = false
+                        stage.stageImage.rotateLeft()
+                    }
+                }
+
+                ToolbarIconButton {
+                    id: viewerRotateRight
+                    objectName: "viewerRotateRight"
+                    visible: stage.zoomable
+                    iconPath: Icons.rotateRight
+                    label: qsTr("Rotate right")
+                    onClicked: {
+                        page.confirmViewerDelete = false
+                        stage.stageImage.rotateRight()
+                    }
+                }
+
+                Button {
+                    objectName: "viewerCopy"
+                    visible: page.viewedItem !== null && (page.fileClipboard || !page.viewedItem.isVideo)
+                    variant: "tonal"
+                    size: "sm"
+                    iconPath: Icons.copy
+                    text: qsTr("Copy")
+                    enabled: !Photos.saving
+                    onClicked: {
+                        page.confirmViewerDelete = false
+                        if (page.viewedItem) page.copyPhotoIds([page.viewedItem.id])
+                    }
+                }
+
+                Button {
+                    variant: "tonal"
+                    size: "sm"
+                    iconPath: page.viewedItem && page.viewedItem.isVideo ? Icons.play : Icons.openExternal
+                    text: page.viewedItem && page.viewedItem.isVideo ? qsTr("Play video") : qsTr("Open in Photos")
+                    enabled: !Photos.saving
+                    onClicked: {
+                        page.confirmViewerDelete = false
+                        if (page.viewedItem) Photos.openItem(page.viewedItem.id)
+                    }
+                }
+
+                Button {
+                    id: viewerDeleteButton
+                    objectName: "viewerDelete"
+                    visible: page.viewedItem !== null
+                    variant: page.confirmViewerDelete ? "fill" : "tonal"
+                    size: "sm"
+                    iconPath: Icons.trash
+                    text: page.confirmViewerDelete ? qsTr("Move to the phone's trash?") : qsTr("Delete")
+                    Accessible.description: page.confirmViewerDelete ? page.viewerDeletePrompt : ""
+                    enabled: !Photos.saving
+                    onClicked: page.deleteViewed()
+                }
+
+                Button {
+                    objectName: "viewerSave"
+                    variant: "fill"
+                    size: "sm"
+                    iconPath: Icons.download
+                    busy: Photos.saving
+                    enabled: page.canTransfer
+                    text: qsTr("Save")
+                    onClicked: {
+                        page.confirmViewerDelete = false
+                        if (page.viewedItem) page.savePhotoIds([page.viewedItem.id], "")
+                    }
+                }
+
+                Button {
+                    variant: "fill"
+                    size: "sm"
+                    iconPath: Icons.send
+                    text: qsTr("Move")
+                    enabled: page.viewedItem !== null && page.canTransfer
+                    onClicked: if (page.viewedItem) moveSheet.ask([page.viewedItem.id])
+                }
+
+                Button {
+                    visible: page.viewedItem !== null && (Qt.platform.os === "windows" || Qt.platform.os === "osx")
+                    variant: "tonal"
+                    size: "sm"
+                    iconPath: Icons.share
+                    text: qsTr("Share")
+                    enabled: page.canTransfer
+                    onClicked: {
+                        page.confirmViewerDelete = false
+                        if (page.viewedItem) Photos.shareItems([page.viewedItem.id])
+                    }
+                }
+
+                // Save to folder and the rest of the photo menu (#1104).
+                ToolbarIconButton {
+                    id: viewerMore
+                    objectName: "viewerMore"
+                    visible: page.viewedItem !== null
+                    iconPath: Icons.more
+                    label: qsTr("More")
+                    onClicked: {
+                        page.confirmViewerDelete = false
+                        page.showPhotoMenu(page.actionIds, viewerMore)
+                    }
+                }
+            }
+
+            Divider { anchors.bottom: parent.bottom; width: parent.width }
+        }
+
+        // Main photo/video stage.
+        PhotosViewerStage {
+            id: stage
+            page: page
+            viewerBar: viewerBar
+        }
+    }
+
+    // ---- Album row component ----
+    component AlbumRow: PhotosAlbumRow {
+    }
+
+    // ---- Virtualized GridView cell component ----
+    component PhotoTile: PhotosPhotoTile {
+    }
+
+    // ---- The phone's files ----
+    PhoneFilesPane {
+        id: filesPane
+        objectName: "photosFiles"
+        anchors.fill: parent
+        visible: page.showingFiles
+        active: page.active && page.showingFiles
+        deviceId: page.deviceId
+        deviceName: page.deviceName
+        sections: page.sections
+        onSectionPicked: (value) => page.showSection(value)
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        anchors.margins: 10
+        radius: Theme.radiusLg
+        color: "transparent"
+        border.width: 2
+        border.color: Theme.primary
+        visible: opacity > 0
+        opacity: AppController.highlightTarget === "photos:main" ? 1.0 : 0.0
+        Behavior on opacity { NumberAnimation { duration: Theme.fadeFast } }
+    }
+
+    ContextMenu {
+        id: photoMenu
+        objectName: "photosContextMenu"
+        onChosen: (key) => page.photoMenuChosen(key)
+    }
+}

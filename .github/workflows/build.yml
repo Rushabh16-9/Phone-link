@@ -1,0 +1,755 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds everything a release ships, at a given version: the Windows
+# installers, Linux packages and CLI, and signed Android app, each checked
+# before it's uploaded (installs, starts, signature). Called by the release
+# workflow (a tag), the nightly one and the canary one (builds from main), so
+# all ship builds made and checked the same way.
+#
+# The signing keys are only in jobs of their own (android-signed, macos), which
+# compile nothing: they take the finished app, sign it and check it. They start
+# together, once everything is built. Artifacts named work-* go from one job to
+# the next and aren't published.
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "The version to build: 1.2.3, a nightly's 1.2.3-nightly.N, or a canary's 1.2.3-nightly.N+canary.<commit>"
+        required: true
+        type: string
+      ref:
+        description: "The commit to build; the one that started the workflow when empty"
+        required: false
+        type: string
+        default: ""
+      signing-environment:
+        description: "The environment that holds the signing keys (docs/technical/releasing.md)"
+        required: true
+        type: string
+    # A secret of the signing environment is used instead of the one given here.
+    secrets:
+      ANDROID_KEYSTORE:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      # The Mac app is signed and notarized when all five are set, else ad-hoc.
+      APPLE_CERT_P12:
+        description: "Base64 of the Developer ID Application certificate and its key (.p12)"
+        required: false
+      APPLE_CERT_PASSWORD:
+        required: false
+      APPLE_API_KEY:
+        description: "Base64 of the App Store Connect API key (.p8) notarytool signs in with"
+        required: false
+      APPLE_API_KEY_ID:
+        required: false
+      APPLE_API_ISSUER:
+        required: false
+      # The Developer ID provisioning profile (base64) that lets the app install
+      # its camera extension, and an optional one for the extension itself; see
+      # desktop/vcam/macos/README.md.
+      APPLE_HOST_PROFILE:
+        required: false
+      APPLE_VCAM_PROFILE:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  QT_VERSION: "6.12.0"
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  windows:
+    name: Windows installer (x64)
+    runs-on: windows-latest
+    timeout-minutes: 95
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Set the version
+        shell: bash
+        run: bash .github/scripts/set-version.sh "$VERSION"
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      # Nightly and Canary reuse the dependencies CI compiled on main in the job
+      # of the same kind (ci.yml, the same shared-key), and save nothing. A
+      # release compiles everything itself.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          shared-key: app-release-windows-x64
+          save-if: false
+      - name: Install Qt
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          arch: win64_msvc2022_64
+          cached-only: "true"
+      - name: Install NSIS
+        shell: pwsh
+        run: ./scripts/install-nsis.ps1
+      - name: Build the installer
+        shell: pwsh
+        # Debug info goes to .pdb files beside the build, not into the app, and
+        # is published as a symbols zip so crash dumps can be read (#532).
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: limited
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: ./scripts/package.ps1
+      - name: The release build has no dev-only QML loading
+        run: python3 scripts/check-no-dev-qml.py target/package/Nectarlink/nectarlink-desktop.exe
+      - name: Check the packaged QML modules have what they import
+        run: python scripts/check-qml-modules.py --qml target/package/Nectarlink/qml --os windows --app-qml desktop/app/qml
+      - name: Check the staged Qt notices
+        shell: pwsh
+        run: |
+          if (-not (Select-String -Path target/package/Nectarlink/THIRD-PARTY-NOTICES.txt -Pattern '^Third-party code inside Qt$' -Quiet)) { exit 1 }
+      - name: Open the main window, with no QML warnings
+        shell: pwsh
+        run: ./scripts/ui-check.ps1
+      - name: Keep the debug symbols
+        shell: pwsh
+        run: |
+          $pdbs = Get-ChildItem 'target/release' -Filter *.pdb -File
+          if (-not $pdbs) { throw 'no .pdb files in target/release' }
+          $pdbs | ForEach-Object { $_.Name }
+          Compress-Archive -Path $pdbs.FullName -DestinationPath "target/package/Nectarlink-$env:VERSION-windows-x64-symbols.zip"
+      - name: Check it updates the last release, keeping its data
+        timeout-minutes: 8
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/smoke-upgrade.ps1
+      - name: Check it installs and uninstalls
+        timeout-minutes: 5
+        shell: pwsh
+        run: ./scripts/smoke-installer.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows
+          path: |
+            target/package/*-setup.exe
+            target/package/*-symbols.zip
+
+  windows-arm64:
+    name: Windows installer (ARM64)
+    runs-on: windows-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Set the version
+        shell: bash
+        run: bash .github/scripts/set-version.sh "$VERSION"
+      - name: Install the pinned Rust toolchain and the ARM64 target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          shared-key: app-release-windows-arm64
+          save-if: false
+      - name: Install Qt (ARM64, with the x64 host tools)
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          arch: win64_msvc2022_arm64_cross_compiled
+          cached-only: "true"
+      - name: Install NSIS
+        shell: pwsh
+        run: ./scripts/install-nsis.ps1
+      - name: Build the installer
+        shell: pwsh
+        # Debug info goes to .pdb files beside the build, not into the app, and
+        # is published as a symbols zip so crash dumps can be read (#532).
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: limited
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: ./scripts/package.ps1 -Arch arm64
+      - name: The release build has no dev-only QML loading
+        run: python3 scripts/check-no-dev-qml.py target/package/Nectarlink/nectarlink-desktop.exe
+      - name: Check the packaged QML modules have what they import
+        run: python scripts/check-qml-modules.py --qml target/package/Nectarlink/qml --os windows --app-qml desktop/app/qml
+      - name: Check the staged Qt notices
+        shell: pwsh
+        run: |
+          if (-not (Select-String -Path target/package/Nectarlink/THIRD-PARTY-NOTICES.txt -Pattern '^Third-party code inside Qt$' -Quiet)) { exit 1 }
+      - name: Keep the debug symbols
+        shell: pwsh
+        run: |
+          $pdbs = Get-ChildItem 'target/aarch64-pc-windows-msvc/release' -Filter *.pdb -File
+          if (-not $pdbs) { throw 'no .pdb files in target/aarch64-pc-windows-msvc/release' }
+          $pdbs | ForEach-Object { $_.Name }
+          Compress-Archive -Path $pdbs.FullName -DestinationPath "target/package/Nectarlink-$env:VERSION-windows-arm64-symbols.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-arm64
+          path: |
+            target/package/*-setup.exe
+            target/package/*-symbols.zip
+
+  # The same packages for both architectures, each built and checked on its
+  # own kind of machine: Ubuntu 24.04 on x86_64, and on 64-bit ARM (#356).
+  linux:
+    name: Linux packages (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            qt_host: linux
+            qt_arch: linux_gcc_64
+            artifact: linux
+            appimagetool_sha256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+            runtime_sha256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            qt_host: linux_arm64
+            qt_arch: linux_gcc_arm64
+            artifact: linux-arm64
+            appimagetool_sha256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+            runtime_sha256: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Set the version
+        run: bash .github/scripts/set-version.sh "$VERSION"
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          shared-key: app-release-linux-${{ matrix.arch == 'x86_64' && 'x64' || 'arm64' }}
+          save-if: false
+      - name: Install system build dependencies
+        run: |
+          # The runner image's Microsoft repository sometimes answers 403; nothing here needs it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgl1-mesa-dev libx11-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev \
+            libfreetype-dev libdbus-1-dev libxtst-dev libavcodec-dev libavutil-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            qt6-l10n-tools file desktop-file-utils appstream rpm shellcheck \
+            libgstreamer-gl1.0-0 libpulse-dev libxcb-glx0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-render0 libxcb-shape0 libxcb-shm0 \
+            libxcb-sync1 libxcb-util1 libxcb-xfixes0 libxcb-xinerama0 libxcb1 libxkbcommon-x11-0 \
+            libxcb-xkb-dev libxcb-cursor0
+          # cxx-qt links with mold, lld or gold, whichever it finds; on arm64
+          # gold hits an internal error with the Cortex-A53 erratum fix, so
+          # give it lld there.
+          if [ "$(uname -m)" = aarch64 ]; then sudo apt-get install -y --no-install-recommends lld; fi
+          pkg-config --exists libavcodec libavutil gstreamer-app-1.0 gstreamer-video-1.0
+      - name: Install Qt
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: ${{ matrix.qt_host }}
+          arch: ${{ matrix.qt_arch }}
+          cached-only: "true"
+      - name: Install appimagetool and the AppImage runtime (pinned, checked)
+        env:
+          ARCH: ${{ matrix.arch }}
+          APPIMAGETOOL_SHA256: ${{ matrix.appimagetool_sha256 }}
+          RUNTIME_SHA256: ${{ matrix.runtime_sha256 }}
+        run: |
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$ARCH.AppImage"
+          curl -fsSL -o "/tmp/runtime-$ARCH" \
+            "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$ARCH"
+          printf '%s  %s\n' "$APPIMAGETOOL_SHA256" /tmp/appimagetool "$RUNTIME_SHA256" "/tmp/runtime-$ARCH" | sha256sum -c -
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+          echo "APPIMAGE_RUNTIME=/tmp/runtime-$ARCH" >> "$GITHUB_ENV"
+      - name: Validate desktop entry and AppStream metadata
+        run: |
+          desktop-file-validate desktop/packaging/linux/nectarlink.desktop
+          appstreamcli validate --no-net desktop/packaging/linux/org.nectarlink.desktop.metainfo.xml
+      - name: Check the install script
+        run: shellcheck -s sh desktop/packaging/linux/install.sh
+      - name: Cache FFmpeg source archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/ffmpeg-sources
+          key: ffmpeg-sources-${{ hashFiles('desktop/packaging/linux/build-ffmpeg-backends.sh') }}
+      - name: Build and package (.deb, .rpm, AppImage, tarball)
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          FFMPEG_SOURCE_CACHE: ${{ runner.temp }}/ffmpeg-sources
+        run: |
+          cargo build --release --locked -p nectarlink-desktop -p nectarlink-mcp -p nectarlink-cli
+          bash ./desktop/packaging/linux/build-ffmpeg-backends.sh
+          ./desktop/packaging/linux/build-deb.sh
+          ./desktop/packaging/linux/build-rpm.sh
+          ./desktop/packaging/linux/build-appimage.sh
+          ./desktop/packaging/linux/build-tarball.sh
+          # The aarch64 CLI archive comes from the linux-arm64-cli job.
+          if [ "$(uname -m)" = x86_64 ]; then bash ./desktop/packaging/linux/build-cli-tarball.sh "$VERSION"; fi
+          cp desktop/packaging/linux/install.sh dist/install.sh
+      - name: The release build has no dev-only QML loading
+        run: python3 scripts/check-no-dev-qml.py target/release/nectarlink-desktop
+      - name: Check video adapters in each package
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          dpkg-deb -c dist/*.deb > /tmp/nectarlink-deb-files
+          rpm -qlp dist/*.rpm > /tmp/nectarlink-rpm-files
+          tar -tzf dist/*.tar.gz > /tmp/nectarlink-tar-files
+          (cd /tmp && "$GITHUB_WORKSPACE"/dist/*.AppImage --appimage-extract 'usr/bin/libnectarlink-video-ffmpeg*.so')
+          for major in 7 8 9; do
+            adapter="libnectarlink-video-ffmpeg${major}.so"
+            grep -F "$adapter" /tmp/nectarlink-deb-files
+            grep -F "$adapter" /tmp/nectarlink-rpm-files
+            grep -F "$adapter" /tmp/nectarlink-tar-files
+            test -f "/tmp/squashfs-root/usr/bin/$adapter"
+          done
+      - name: Check the license and notices in each package
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          for doc in LICENSE THIRD-PARTY-NOTICES.txt; do
+            grep -F "./usr/share/doc/nectarlink/$doc" /tmp/nectarlink-deb-files
+            grep -Fx "/usr/share/doc/nectarlink/$doc" /tmp/nectarlink-rpm-files
+            grep -E "^Nectarlink-[^/]+/$doc\$" /tmp/nectarlink-tar-files
+            (cd /tmp && "$GITHUB_WORKSPACE"/dist/*.AppImage --appimage-extract "usr/share/doc/nectarlink/$doc" >/dev/null)
+            test -s "/tmp/squashfs-root/usr/share/doc/nectarlink/$doc"
+          done
+          grep -q '^Third-party code inside Qt$' /tmp/squashfs-root/usr/share/doc/nectarlink/THIRD-PARTY-NOTICES.txt
+          ls -l dist
+      - name: Check that each package starts
+        # A package that doesn't start must not ship. The .deb goes into a
+        # clean Ubuntu 24.04, the oldest system the build supports.
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/appimage
+          (cd /tmp/appimage && APPIMAGE_EXTRACT_AND_RUN=1 "$GITHUB_WORKSPACE"/dist/*.AppImage --appimage-extract >/dev/null)
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/desktop/packaging/linux:/scripts:ro" \
+            -v /tmp/appimage/squashfs-root:/appimage:ro ubuntu:24.04 bash -euc '
+            apt-get update -qq
+            # The image leaves out /usr/share/doc. Real systems keep it, so this test does too.
+            rm -f /etc/dpkg/dpkg.cfg.d/excludes
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null
+            nectarlink-desktop --version
+            # The CLI and the units of the headless node (#731).
+            nectarlink --version
+            nectarlink daemon --check >/dev/null
+            grep -q "^Third-party code inside Qt$" /usr/share/doc/nectarlink/THIRD-PARTY-NOTICES.txt
+            test -f /usr/lib/systemd/user/nectarlink-node.service
+            test -f /usr/lib/systemd/system/nectarlink-node.service
+            # --version loads no platform plugin or QML module: check every
+            # library, plugin and QML plugin the packages ship (only what the
+            # app loads, qt-bundle.sh) finds what it links.
+            bash /scripts/check-libraries.sh /usr/lib/nectarlink
+            mkdir /tarball && tar -xzf /dist/*.tar.gz -C /tarball
+            grep -q "^Third-party code inside Qt$" /tarball/Nectarlink-*/THIRD-PARTY-NOTICES.txt
+            bash /scripts/check-libraries.sh /tarball/Nectarlink-*
+            bash /scripts/check-libraries.sh /appimage/usr'
+          docker run --rm -v "$PWD/dist:/dist:ro" fedora:40 bash -euc '
+            # The image installs no docs (tsflags=nodocs). Real systems do.
+            dnf install -y -q --nogpgcheck --setopt=tsflags= /dist/*.rpm >/dev/null
+            grep -q "^Third-party code inside Qt$" /usr/share/doc/nectarlink/THIRD-PARTY-NOTICES.txt
+            nectarlink-desktop --version'
+          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/*.AppImage --version
+          # The AppImage says where its updates are, and its .zsync is there (#672).
+          info=$(./dist/*.AppImage --appimage-updateinformation)
+          echo "update information: $info"
+          case "$VERSION" in
+            *+canary*) want="|canary|" ;;
+            *-*) want="" ;;
+            *) want="|latest|" ;;
+          esac
+          if [ -n "$want" ]; then
+            case "$info" in gh-releases-zsync\|*"$want"Nectarlink-\*-"$ARCH".AppImage.zsync) ;; *) echo "unexpected update information"; exit 1 ;; esac
+            test -s dist/*.AppImage.zsync
+          fi
+          mkdir -p /tmp/tarball && tar -xzf dist/*.tar.gz -C /tmp/tarball
+          /tmp/tarball/*/nectarlink-desktop --version
+      - name: Check that install.sh installs and removes each package
+        # The one-line install, from these files instead of GitHub: the .deb on
+        # Ubuntu, the .rpm on Fedora, and the tarball in a home folder.
+        run: |
+          (cd dist && sha256sum *.deb *.rpm *.tar.gz > SHA256SUMS.txt)
+          for image in ubuntu:24.04 fedora:40; do
+            docker run --rm -v "$PWD/dist:/dist:ro" -e NECTARLINK_ASSETS_DIR=/dist "$image" sh -euc '
+              sh /dist/install.sh
+              nectarlink-desktop --version
+              sh /dist/install.sh --uninstall
+              # The shell remembers where it last ran the app, and dash
+              # reports that even once the file is gone.
+              hash -r
+              ! command -v nectarlink-desktop'
+          done
+          # The tarball goes in a home folder and can't add system libraries;
+          # a desktop has them, a bare container doesn't. Installing the .deb
+          # and removing just it leaves exactly the libraries the app needs.
+          docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:24.04 sh -euc '
+            apt-get update -qq
+            # The image leaves out /usr/share/doc. Real systems keep it, so this test does too.
+            rm -f /etc/dpkg/dpkg.cfg.d/excludes
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null
+            apt-get remove -y -qq nectarlink >/dev/null
+            useradd -m user
+            su user -c "NECTARLINK_ASSETS_DIR=/dist sh /dist/install.sh && ~/.local/bin/nectarlink-desktop --version"'
+          rm dist/SHA256SUMS.txt
+      # One install.sh serves both architectures: the x86_64 job ships it.
+      - name: Leave install.sh to the x86_64 files
+        if: matrix.arch != 'x86_64'
+        run: rm dist/install.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.AppImage
+            dist/*.AppImage.zsync
+            dist/*.tar.gz
+            dist/*-linux-x86_64-cli.tar.xz
+            dist/install.sh
+
+  linux-arm64-cli:
+    name: Headless CLI (Linux ARM64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Set the version
+        run: bash .github/scripts/set-version.sh "$VERSION"
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          shared-key: core-ubuntu-24.04-arm
+          save-if: false
+      - name: Build the CLI
+        run: cargo build --locked --release -p nectarlink-cli
+      - name: Check and package the CLI
+        run: bash desktop/packaging/linux/build-cli-tarball.sh "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-arm64-cli
+          path: dist/*-linux-aarch64-cli.tar.xz
+
+  android:
+    name: Android app
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Set the version
+        run: bash .github/scripts/set-version.sh "$VERSION"
+      - name: Install the pinned Rust toolchain and the Android targets
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+      - name: Install cargo-ndk
+        uses: ./.github/actions/install-cargo-ndk
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          cmdline-tools-version: "16111833"
+          packages: "platforms;android-37.1 ndk;30.0.16248370"
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          # As for Rust: a release starts from nothing, and nothing is saved here.
+          cache-disabled: ${{ startsWith(github.ref, 'refs/tags/') }}
+          cache-read-only: true
+      - name: Build unsigned
+        working-directory: android
+        run: ./gradlew --no-daemon assembleGithubRelease -Pnectarlink.unsigned=true -Pnectarlink.abis=arm64-v8a,armeabi-v7a
+      - name: Collect the app and its code map
+        # The release APK is minified, so a crash report from the phone names
+        # classes like HomeScreenKt$$ExternalSyntheticLambda120. R8's mapping
+        # turns them back into the code's names; it's published as a symbols
+        # zip, like the Windows PDBs.
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/github/release/app-github-release-unsigned.apk out/unsigned.apk
+          mapping=android/app/build/outputs/mapping/githubRelease/mapping.txt
+          test -s "$mapping"
+          (cd "$(dirname "$mapping")" && zip -q -9 "$GITHUB_WORKSPACE/out/Nectarlink-${VERSION}-android-symbols.zip" mapping.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: work-android
+          path: out/
+          retention-days: 7
+
+  android-signed:
+    name: Android app (signed)
+    needs: [windows, windows-arm64, linux, linux-arm64-cli, android, macos-app]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ inputs.signing-environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            android/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: work-android
+          path: out
+      - name: Find the signing tools
+        run: |
+          # The runner has these; if a newer image drops them, get the same ones.
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          if [ ! -x "$tools/apksigner" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;37.0.0" > /dev/null
+          fi
+          "$tools/apksigner" --version
+          echo "TOOLS=$tools" >> "$GITHUB_ENV"
+      - name: Sign the finished APK
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "${KEYSTORE:?}" | base64 -d > "$key"
+          unset KEYSTORE
+          out="out/Nectarlink-${VERSION}-android.apk"
+          "$TOOLS/zipalign" -P 16 -f 4 out/unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$TOOLS/apksigner" sign --v4-signing-enabled false --ks "$key" --ks-key-alias nectarlink \
+            --ks-pass env:STORE_PASSWORD --key-pass env:STORE_PASSWORD --out "$out" "$RUNNER_TEMP/aligned.apk"
+          rm out/unsigned.apk
+          "$TOOLS/apksigner" verify --print-certs "$out"
+          chmod 644 "$out"
+      - name: Forget the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+      - name: Check 16 KB ELF alignment in the signed APK
+        run: python3 .github/scripts/check_apk_alignment.py "out/Nectarlink-${VERSION}-android.apk" readelf
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android
+          path: |
+            out/*.apk
+            out/*-symbols.zip
+
+  # The universal Mac app's two halves, side by side.
+  macos-build:
+    name: macOS app (${{ matrix.arch }})
+    runs-on: macos-latest
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Set the version
+        run: bash .github/scripts/set-version.sh "$VERSION"
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$TARGET"
+      # CI only builds the Apple silicon half, so there's no cache for the other.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ matrix.arch == 'arm64' && !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          shared-key: app-release-macos-arm64
+          save-if: false
+      - name: Install Qt
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: mac
+          arch: clang_64
+          cached-only: "true"
+      - name: Build
+        env:
+          # As build-dmg.sh sets it: Info.plist's LSMinimumSystemVersion.
+          MACOSX_DEPLOYMENT_TARGET: "14.4"
+        run: cargo build --locked --release --target "$TARGET" -p nectarlink-desktop -p nectarlink-mcp
+      - name: The release build has no dev-only QML loading
+        run: python3 scripts/check-no-dev-qml.py "target/$TARGET/release/nectarlink-desktop"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: work-macos-${{ matrix.arch }}
+          path: |
+            target/${{ matrix.target }}/release/nectarlink-desktop
+            target/${{ matrix.target }}/release/nectarlink-agent
+          if-no-files-found: error
+          retention-days: 7
+
+  # Joins them and adds Qt, the camera extension and the notices.
+  macos-app:
+    name: macOS app (universal)
+    needs: macos-build
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Set the version
+        run: bash .github/scripts/set-version.sh "$VERSION"
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install Qt
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: mac
+          arch: clang_64
+          cached-only: "true"
+      # Where build-dmg.sh looks for them; with both there it compiles neither.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: work-macos-arm64
+          path: target/aarch64-apple-darwin/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: work-macos-x86_64
+          path: target/x86_64-apple-darwin/release
+      - name: Stage the universal app
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            test -s "target/$target/release/nectarlink-desktop"
+            test -s "target/$target/release/nectarlink-agent"
+          done
+          PREPARE_BUNDLE="$RUNNER_TEMP/NectarLink.app" bash desktop/packaging/macos/build-dmg.sh
+      # A tar: artifacts keep neither the frameworks' links nor what may run.
+      - name: Pack it
+        run: COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/NectarLink.app.tar.gz" -C "$RUNNER_TEMP" NectarLink.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: work-macos-app
+          path: ${{ runner.temp }}/NectarLink.app.tar.gz
+          retention-days: 7
+
+  macos:
+    name: macOS DMG (universal)
+    needs: [windows, windows-arm64, linux, linux-arm64-cli, android, macos-app]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    environment: ${{ inputs.signing-environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: work-macos-app
+          path: ${{ runner.temp }}
+      - name: Unpack the app
+        run: tar -xzf "$RUNNER_TEMP/NectarLink.app.tar.gz" -C "$RUNNER_TEMP"
+      - name: Sign the finished app and package the DMG
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_HOST_PROFILE: ${{ secrets.APPLE_HOST_PROFILE }}
+          APPLE_VCAM_PROFILE: ${{ secrets.APPLE_VCAM_PROFILE }}
+        run: |
+          set -euo pipefail
+          set=0
+          for name in APPLE_CERT_P12 APPLE_CERT_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            [ -z "${!name}" ] || set=$((set + 1))
+          done
+          if [ "$set" -ne 0 ] && [ "$set" -ne 5 ]; then
+            echo "::error::$set of the five APPLE_* signing secrets are set; set all five, or none for an unsigned DMG"
+            exit 1
+          fi
+          if [ "$set" -eq 0 ]; then
+            if [ -n "$APPLE_HOST_PROFILE$APPLE_VCAM_PROFILE" ]; then
+              echo "::error::the camera extension's provisioning profiles need the five APPLE_* signing secrets too"
+              exit 1
+            fi
+            echo "::notice::no Apple signing secrets: the DMG is ad-hoc signed and can't install the camera extension"
+          fi
+          if [ "$set" -eq 5 ]; then
+            keychain="$RUNNER_TEMP/signing.keychain-db"
+            password=$(uuidgen)
+            echo "$APPLE_CERT_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+            security create-keychain -p "$password" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$password" "$keychain"
+            security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')
+            if [ -z "$identity" ]; then
+              echo "::error::the certificate isn't a Developer ID Application one"
+              exit 1
+            fi
+            echo "$APPLE_API_KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+            export SIGN_IDENTITY="$identity" KEYCHAIN_PATH="$keychain" REQUIRE_SIGNING=1
+            export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+            if [ -n "$APPLE_HOST_PROFILE" ]; then
+              export HOST_PROVISIONING_PROFILE="$RUNNER_TEMP/host.provisionprofile" REQUIRE_VCAM=1
+              echo "$APPLE_HOST_PROFILE" | base64 --decode > "$HOST_PROVISIONING_PROFILE"
+              if [ -n "$APPLE_VCAM_PROFILE" ]; then
+                export VCAM_PROVISIONING_PROFILE="$RUNNER_TEMP/vcam.provisionprofile"
+                echo "$APPLE_VCAM_PROFILE" | base64 --decode > "$VCAM_PROVISIONING_PROFILE"
+              fi
+            fi
+          fi
+          unset APPLE_CERT_P12 APPLE_CERT_PASSWORD APPLE_API_KEY APPLE_HOST_PROFILE APPLE_VCAM_PROFILE
+          SIGN_BUNDLE="$RUNNER_TEMP/NectarLink.app" bash desktop/packaging/macos/build-dmg.sh
+      - name: Remove the signing keychain and key
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/host.provisionprofile" "$RUNNER_TEMP/vcam.provisionprofile"
+      - name: Check the DMG launches cleanly and carries its translations
+        run: |
+          MNT=$(mktemp -d)
+          hdiutil attach dist/*.dmg -mountpoint "$MNT" -nobrowse -quiet
+          lipo -archs "$MNT/NectarLink.app/Contents/MacOS/nectarlink-desktop"
+          "$MNT/NectarLink.app/Contents/MacOS/nectarlink-desktop" --version
+          ls "$MNT/NectarLink.app/Contents/Resources/"nectarlink_*.qm
+          grep -q '^Third-party code inside Qt$' "$MNT/NectarLink.app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+          test -s "$MNT/NectarLink.app/Contents/Resources/LICENSE"
+          test -x "$MNT/NectarLink.app/Contents/MacOS/nectarlink-agent"
+          # The camera extension, both architectures, signed.
+          EXT="$MNT/NectarLink.app/Contents/Library/SystemExtensions/app.nectarlink.desktop.camera-extension.systemextension"
+          test -d "$EXT"
+          codesign --verify --deep --strict "$MNT/NectarLink.app"
+          codesign --verify --strict "$EXT"
+          [ "$(lipo -archs "$EXT/Contents/MacOS/app.nectarlink.desktop.camera-extension" | tr ' ' '\n' | sort | tr '\n' ' ')" = "arm64 x86_64 " ]
+          hdiutil detach "$MNT" -quiet
+          rmdir "$MNT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos
+          path: dist/*.dmg

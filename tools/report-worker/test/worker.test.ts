@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { env } from "cloudflare:test";
+import { beforeEach, describe, expect, it } from "vitest";
+
+import { GitHubError, type GitHub, appJwt, pkcs8 } from "../src/github";
+import { handle, sweep } from "../src/index";
+import { hex, leadingZeros, sha256, solve, verify } from "../src/pow";
+import { crashDetails, issueBody, merge, parse, repeatCrashBody, replyBody, title, titleText } from "../src/report";
+
+const NOW = 1_795_000_000;
+const BITS = Number(env.POW_BITS);
+
+class FakeGitHub implements GitHub {
+  issues: { number: number; title: string; body: string; labels: string[]; state: "open" | "closed" }[] = [];
+  comments = new Map<number, { issue: number; body: string }>();
+  down = false;
+  delayMs = 0;
+
+  async createIssue(title: string, body: string, labels: string[]): Promise<number> {
+    if (this.delayMs > 0) await new Promise((r) => setTimeout(r, this.delayMs));
+    if (this.down) throw new GitHubError(503);
+    const number = 100 + this.issues.length;
+    this.issues.push({ number, title, body, labels, state: "open" });
+    return number;
+  }
+  async issueState(issue: number): Promise<"open" | "closed" | "gone"> {
+    if (this.down) throw new GitHubError(503);
+    return this.issues.find((i) => i.number === issue)?.state ?? "gone";
+  }
+  async createComment(issue: number, body: string): Promise<number> {
+    if (this.delayMs > 0) await new Promise((r) => setTimeout(r, this.delayMs));
+    if (this.down) throw new GitHubError(503);
+    const id = 9000 + this.comments.size;
+    this.comments.set(id, { issue, body });
+    return id;
+  }
+  async updateComment(comment: number, body: string): Promise<void> {
+    if (this.down) throw new GitHubError(503);
+    const c = this.comments.get(comment);
+    if (!c) throw new GitHubError(404);
+    c.body = body;
+  }
+}
+
+let rids = 0;
+function report(over: Record<string, unknown> = {}): Record<string, unknown> {
+  rids += 1;
+  return {
+    schema: 1,
+    rid: `rid${String(rids).padStart(16, "0")}`,
+    kind: "person",
+    area: "connection",
+    summary: "The phone drops off every few minutes",
+    versions: ["0.1.6"],
+    platforms: ["windows", "android"],
+    body: `NectarLink problem report (format 1, id ${rids})\nArea: Connection\n`,
+    ...over,
+  };
+}
+
+async function post(
+  github: GitHub,
+  value: unknown,
+  opts: { ip?: string; proof?: string | null; now?: number } = {},
+): Promise<Response> {
+  const text = JSON.stringify(value);
+  const now = opts.now ?? NOW;
+  const proof =
+    opts.proof === undefined ? await solve(hex(await sha256(text)), BITS, now) : opts.proof;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "cf-connecting-ip": opts.ip ?? "198.51.100.7",
+  };
+  if (proof !== null) headers["x-proof"] = proof;
+  return handle(new Request("https://r.example/v1/report", { method: "POST", headers, body: text }), env, github, now);
+}
+
+async function get(github: GitHub, rid: string): Promise<Response> {
+  return handle(new Request(`https://r.example/v1/report/${rid}`), env, github, NOW);
+}
+
+beforeEach(async () => {
+  for (const t of ["reports", "sigs", "queue", "salts", "senders", "days", "replies"]) {
+    await env.DB.prepare(`DELETE FROM ${t}`).run();
+  }
+});
+
+describe("proof of work", () => {
+  it("counts leading zero bits", () => {
+    expect(leadingZeros(Uint8Array.from([0, 0, 0x0f]))).toBe(20);
+    expect(leadingZeros(Uint8Array.from([0x80]))).toBe(0);
+    expect(leadingZeros(Uint8Array.from([0, 1]))).toBe(15);
+  });
+
+  it("is bound to the body and the time", async () => {
+    const proof = await solve("aa", BITS, NOW);
+    expect(await verify(proof, "aa", BITS, NOW)).toBe(true);
+    expect(await verify(proof, "aa", BITS, NOW + 601)).toBe(false);
+    expect(await verify("12.x", "aa", BITS, NOW)).toBe(false);
+    expect(await verify(null, "aa", BITS, NOW)).toBe(false);
+  });
+
+  it("matches the app's test vector", async () => {
+    // core/nectarlink-core/src/diag/send.rs, proof_matches_the_worker
+    expect(hex(await sha256("abc|1795000000|0"))).toBe(
+      "096f166aa433a9b7c070d18c9b70d8727ffbcf0d9f0b81f4ae94221aeefe2a89",
+    );
+  });
+
+  it("is checked before anything is stored or sent", async () => {
+    const github = new FakeGitHub();
+    const value = report();
+    const hash = hex(await sha256(JSON.stringify(value)));
+    let wrong = 0;
+    while (await verify(`${NOW}.${wrong}`, hash, BITS, NOW)) wrong++;
+    for (const proof of [null, `${NOW}.${wrong}`, `${NOW - 601}.0`, "x"]) {
+      expect((await post(github, value, { proof })).status).toBe(403);
+    }
+    expect(github.issues).toHaveLength(0);
+    const stored = await env.DB.prepare("SELECT COUNT(*) AS n FROM senders").first<{ n: number }>();
+    expect(stored?.n).toBe(0);
+  });
+});
+
+describe("reports", () => {
+  it("files a new issue with a fixed title, labels and a fenced body", async () => {
+    const github = new FakeGitHub();
+    const res = await post(github, report());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ issue: 100, url: "https://github.com/thtbee/nectarlink/issues/100" });
+    const [issue] = github.issues;
+    expect(issue.title).toBe("[Connection] The phone drops off every few minutes");
+    expect(issue.labels).toEqual(["from-app", "needs-triage", "area:connection"]);
+    expect(issue.body).toContain("```text\nNectarLink problem report");
+  });
+
+  it("rejects what doesn't match the schema", async () => {
+    const github = new FakeGitHub();
+    for (const bad of [
+      { area: "everything" },
+      { schema: 9 },
+      { rid: "UPPER-case-rid-0000" },
+      { versions: ["1.0"] },
+      { platforms: ["amiga"] },
+      { kind: "crash" },
+      { sig: "zzzzzzzzzzzz" },
+      { body: "" },
+      { body: "x".repeat(61 * 1024) },
+    ]) {
+      const res = await post(github, report(bad));
+      expect(res.status, Object.keys(bad).join()).toBe(400);
+    }
+    expect(github.issues).toHaveLength(0);
+  });
+
+  it("rejects bodies that are too big or not JSON", async () => {
+    const github = new FakeGitHub();
+    const big = await handle(
+      new Request("https://r.example/v1/report", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "x".repeat(65 * 1024),
+      }),
+      env,
+      github,
+      NOW,
+    );
+    expect(big.status).toBe(413);
+    const text = await handle(
+      new Request("https://r.example/v1/report", { method: "POST", body: "{}" }),
+      env,
+      github,
+      NOW,
+    );
+    expect(text.status).toBe(415);
+  });
+
+  it("files a resend once", async () => {
+    const github = new FakeGitHub();
+    const value = report();
+    expect((await post(github, value)).status).toBe(200);
+    const again = await post(github, value);
+    expect(await again.json()).toMatchObject({ issue: 100 });
+    expect(github.issues).toHaveLength(1);
+  });
+
+  it("counts simultaneous reports against the same daily allowance", async () => {
+    const github = new FakeGitHub();
+    const results = await Promise.all(Array.from({ length: 7 }, () => post(github, report())));
+    expect(results.filter((res) => res.status === 429)).toHaveLength(2);
+    expect(github.issues).toHaveLength(5);
+  });
+
+  it("limits each sender per day without keeping the address", async () => {
+    const github = new FakeGitHub();
+    for (let i = 0; i < 5; i++) expect((await post(github, report())).status).toBe(200);
+    expect((await post(github, report())).status).toBe(429);
+    expect((await post(github, report(), { ip: "203.0.113.9" })).status).toBe(200);
+    const rows = await env.DB.prepare("SELECT hash FROM senders").all<{ hash: string }>();
+    for (const row of rows.results) expect(row.hash).toMatch(/^[0-9a-f]{64}$/);
+    const dump = JSON.stringify((await env.DB.prepare("SELECT * FROM senders").all()).results);
+    expect(dump).not.toContain("198.51.100.7");
+  });
+
+  it("waits in the queue past the day's limit", async () => {
+    const github = new FakeGitHub();
+    const limited = { ...env, DAILY_ISSUES: "1" };
+    const send = async (v: unknown, ip: string) => {
+      const text = JSON.stringify(v);
+      const proof = await solve(hex(await sha256(text)), BITS, NOW);
+      return handle(
+        new Request("https://r.example/v1/report", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-proof": proof, "cf-connecting-ip": ip },
+          body: text,
+        }),
+        limited,
+        github,
+        NOW,
+      );
+    };
+    expect((await send(report(), "a")).status).toBe(200);
+    const second = report();
+    const res = await send(second, "b");
+    expect(res.status).toBe(202);
+    expect((await get(github, second.rid as string)).status).toBe(202);
+    await sweep(limited, github, NOW + 86_400);
+    expect(github.issues).toHaveLength(2);
+    expect(await (await get(github, second.rid as string)).json()).toMatchObject({ issue: 101 });
+  });
+
+  it("enforces the daily issue limit across concurrent reports and releases quota on failure", async () => {
+    const github = new FakeGitHub();
+    const limited = { ...env, DAILY_ISSUES: "1" };
+    const makeReq = async (v: unknown, ip: string) => {
+      const text = JSON.stringify(v);
+      const proof = await solve(hex(await sha256(text)), BITS, NOW);
+      return new Request("https://r.example/v1/report", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-proof": proof, "cf-connecting-ip": ip },
+        body: text,
+      });
+    };
+
+    // A failed GitHub call must not consume today's single issue slot.
+    github.down = true;
+    expect((await handle(await makeReq(report(), "a"), limited, github, NOW)).status).toBe(202);
+    const afterFail = await env.DB.prepare("SELECT issues FROM days").first<{ issues: number }>();
+    expect(afterFail?.issues).toBe(0);
+
+    // Three concurrent reports with DAILY_ISSUES=1 must file only one and queue the rest.
+    github.down = false;
+    github.delayMs = 10;
+    const reqs = await Promise.all([makeReq(report(), "b"), makeReq(report(), "c"), makeReq(report(), "d")]);
+    const responses = await Promise.all(reqs.map((req) => handle(req, limited, github, NOW)));
+    expect(responses.map((r) => r.status).sort((a, b) => a - b)).toEqual([200, 202, 202]);
+    expect(github.issues).toHaveLength(1);
+  });
+});
+
+describe("crashes", () => {
+  it("counts a known crash on its open issue with one tally comment", async () => {
+    const github = new FakeGitHub();
+    const crash = (v: string, p: string) =>
+      report({ kind: "crash", sig: "b3af6c6e31db", summary: "", versions: [v], platforms: [p] });
+    expect(await (await post(github, crash("0.1.6", "windows"))).json()).toMatchObject({ issue: 100 });
+    expect(github.issues[0].title).toBe("[Connection] Crash b3af6c6e31db");
+    expect(github.issues[0].labels).toContain("crash");
+    expect(await (await post(github, crash("0.1.6", "android"))).json()).toMatchObject({ issue: 100 });
+    expect(await (await post(github, crash("0.1.7", "android"))).json()).toMatchObject({ issue: 100 });
+    expect(github.issues).toHaveLength(1);
+    expect(github.comments.size).toBe(1);
+    const tally = [...github.comments.values()][0].body;
+    expect(tally).toContain("**3** times");
+    expect(tally).toContain("0.1.6, 0.1.7");
+    expect(tally).toContain("windows, android");
+  });
+
+  it("opens a new issue once the old one is closed", async () => {
+    const github = new FakeGitHub();
+    const crash = () => report({ kind: "crash", sig: "b3af6c6e31db", summary: "" });
+    await post(github, crash());
+    github.issues[0].state = "closed";
+    expect(await (await post(github, crash())).json()).toMatchObject({ issue: 101 });
+  });
+
+  it("gives a person's report its own issue even with a known crash", async () => {
+    const github = new FakeGitHub();
+    await post(github, report({ kind: "crash", sig: "b3af6c6e31db", summary: "" }));
+    const res = await post(github, report({ sig: "b3af6c6e31db" }));
+    expect(await res.json()).toMatchObject({ issue: 101 });
+  });
+
+  it("posts a repeat crash's stack details when an open issue lacks them, deduped by stack (#1259)", async () => {
+    const github = new FakeGitHub();
+    const sig = "44cab6bcc121";
+    const oldBody = [
+      "NectarLink problem report (format 1, id old1)",
+      "## Crashes on the pc",
+      "",
+      `- ${sig} native at ntdll.dll+0: exception c0000005 (version 0.1.6, 2026-12-05 18:50 UTC)`,
+    ].join("\n");
+    const stackABody = (id: string, ver: string) =>
+      [
+        `NectarLink problem report (format 1, id ${id})`,
+        "## Crashes on the pc",
+        "",
+        `- ${sig} native at ntdll.dll+0x4a2b0: exception c0000005 (read null+0x18) (version ${ver}, 2026-12-08 18:50 UTC)`,
+        "  - thread: main",
+        "  - frames: ntdll.dll+0x4a2b0, nectarlink-desktop.exe+0x12345",
+      ].join("\n");
+    const stackBBody = [
+      "NectarLink problem report (format 1, id n7b)",
+      "## Crashes on the pc",
+      "",
+      `- ${sig} native at ntdll.dll+0x99990: exception c0000005 (write elsewhere) (version 0.1.7-nightly.7, 2026-12-09 10:00 UTC)`,
+      "  - thread: nectarlink-core",
+      "  - frames: ntdll.dll+0x99990, nectarlink-desktop.exe+0x54321",
+    ].join("\n");
+
+    // 1. Old build opens the issue without frames.
+    await post(github, report({ kind: "crash", sig, summary: "", versions: ["0.1.6"], body: oldBody }));
+    expect(github.issues).toHaveLength(1);
+    expect(github.comments.size).toBe(0);
+
+    // 2. Nightly repeat brings frames: tally comment + fenced detail comment.
+    await post(
+      github,
+      report({ kind: "crash", sig, summary: "", versions: ["0.1.7-nightly.6"], body: stackABody("n6a", "0.1.7-nightly.6") }),
+    );
+    expect(github.issues).toHaveLength(1);
+    expect(github.comments.size).toBe(2);
+    const comments1 = [...github.comments.values()];
+    expect(comments1[0].body).toContain("**2** times");
+    expect(comments1[1].body).toContain("Another report of this crash arrived with new details:");
+    expect(comments1[1].body).toContain("frames: ntdll.dll+0x4a2b0, nectarlink-desktop.exe+0x12345");
+
+    // 3. Another repeat with the same stack only bumps the tally (no duplicate detail comment).
+    await post(
+      github,
+      report({ kind: "crash", sig, summary: "", versions: ["0.1.7-nightly.7"], body: stackABody("n7a", "0.1.7-nightly.7") }),
+    );
+    expect(github.comments.size).toBe(2);
+    expect([...github.comments.values()][0].body).toContain("**3** times");
+
+    // 4. A different stack under the same signature posts one more detail comment.
+    await post(
+      github,
+      report({ kind: "crash", sig, summary: "", versions: ["0.1.7-nightly.7"], body: stackBBody }),
+    );
+    expect(github.comments.size).toBe(3);
+    expect([...github.comments.values()][2].body).toContain("frames: ntdll.dll+0x99990, nectarlink-desktop.exe+0x54321");
+
+    // 5. Never stores report text in D1 (only 12-hex hashes).
+    const row = await env.DB.prepare("SELECT detail_hashes FROM sigs WHERE sig = ?1")
+      .bind(sig)
+      .first<{ detail_hashes: string }>();
+    const hashes = JSON.parse(row?.detail_hashes ?? "[]") as string[];
+    expect(hashes).toHaveLength(2);
+    for (const h of hashes) expect(h).toMatch(/^[0-9a-f]{12}$/);
+    expect(row?.detail_hashes).not.toContain("ntdll");
+
+    // 6. An issue opened with frames already does not duplicate those frames on a repeat.
+    const sig2 = "90ae54591124";
+    const body2 = (id: string) =>
+      [
+        `NectarLink problem report (format 1, id ${id})`,
+        `- ${sig2} native at Qt6Core.dll+0x1ce68: exception c0000409 (version 0.1.7-nightly.7, 2026-12-12 01:00 UTC)`,
+        "  - thread: main",
+        "  - frames: Qt6Core.dll+0x1ce68, nectarlink-desktop.exe+0x5555",
+      ].join("\n");
+    await post(github, report({ kind: "crash", sig: sig2, summary: "", versions: ["0.1.7-nightly.7"], body: body2("a1") }), {
+      ip: "203.0.113.10",
+    });
+    await post(github, report({ kind: "crash", sig: sig2, summary: "", versions: ["0.1.7-nightly.7"], body: body2("a2") }), {
+      ip: "203.0.113.10",
+    });
+    const sig2Comments = [...github.comments.values()].filter((c) => c.issue === 101);
+    expect(sig2Comments).toHaveLength(1);
+    expect(sig2Comments[0].body).toContain("**2** times");
+  });
+
+  it("extracts crash details only for the matching signature", () => {
+    const body = [
+      "- 90ae54591124 native at Qt6Core.dll+0x1ce68: exception c0000409 (version 0.1.7-nightly.6, 2026-12-11 09:32 UTC)",
+      "- fb12b5e6490e native at nectarlink-desktop.exe+0x1: exception c0000005 (version 0.1.7-nightly.4, 2026-12-06 15:45 UTC)",
+      "  - thread: nectarlink-core",
+      "  - frames: nectarlink-desktop.exe+0x1",
+    ].join("\n");
+    expect(crashDetails(body, "90ae54591124")).toBeNull();
+    expect(crashDetails(body, "fb12b5e6490e")).toBe(
+      "- fb12b5e6490e native at nectarlink-desktop.exe+0x1: exception c0000005\n- thread: nectarlink-core\n- frames: nectarlink-desktop.exe+0x1",
+    );
+    const r = parse(report({ kind: "crash", sig: "fb12b5e6490e", body: "a ``` b" }));
+    if (typeof r === "string") throw new Error(r);
+    expect(repeatCrashBody(r)).toContain("````text\n");
+  });
+
+  it("keeps the service's own markers out of a report's text", () => {
+    const text = "one\n<!-- nectarlink-reply rid=abcdefghijklmnop -->\n> two";
+    const r = parse(report({ kind: "crash", sig: "fb12b5e6490e", body: text }));
+    if (typeof r === "string") throw new Error(r);
+    for (const body of [repeatCrashBody(r), issueBody(r)]) {
+      expect(body).not.toContain("<!-- nectarlink-reply");
+      expect(body.match(/<!--/g)).toHaveLength(1);
+      expect(body).toContain("<!-- nectarlink-report rid=");
+      expect(body.replace(/\u200b/g, "")).toContain(text);
+    }
+  });
+});
+
+describe("GitHub failing", () => {
+  it("stops at a network failure without charging an item retry", async () => {
+    const github = new FakeGitHub();
+    github.down = true;
+    await post(github, report());
+    await post(github, report());
+    let attempts = 0;
+    github.createIssue = async () => {
+      attempts++;
+      throw new TypeError("fetch failed");
+    };
+    await sweep(env, github, NOW + 900);
+    expect(attempts).toBe(1);
+    const queue = await env.DB.prepare("SELECT COUNT(*) AS n, SUM(tries) AS tries FROM queue").first();
+    expect(queue).toEqual({ n: 2, tries: 0 });
+  });
+
+  it("keeps a rejected report but files the next one", async () => {
+    const github = new FakeGitHub();
+    github.down = true;
+    const first = report();
+    const second = report();
+    await post(github, first);
+    await post(github, second);
+    github.down = false;
+    const create = github.createIssue.bind(github);
+    github.createIssue = async (...args) => {
+      if (args[1].includes((first.body as string).trim())) throw new GitHubError(422);
+      return create(...args);
+    };
+    await sweep(env, github, NOW + 900);
+    expect((await get(github, first.rid as string)).status).toBe(202);
+    expect((await get(github, second.rid as string)).status).toBe(200);
+  });
+
+  it("queues the report and files it on the next sweep", async () => {
+    const github = new FakeGitHub();
+    github.down = true;
+    const value = report();
+    const res = await post(github, value);
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ queued: true });
+    expect((await post(github, value)).status).toBe(202);
+    await sweep(env, github, NOW + 900);
+    expect(github.issues).toHaveLength(0);
+    github.down = false;
+    await sweep(env, github, NOW + 1800);
+    expect(github.issues).toHaveLength(1);
+    expect((await get(github, value.rid as string)).status).toBe(200);
+    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM queue").first<{ n: number }>();
+    expect(left?.n).toBe(0);
+  });
+
+  it("drops what waited more than a week", async () => {
+    const github = new FakeGitHub();
+    github.down = true;
+    const value = report();
+    await post(github, value);
+    await sweep(env, github, NOW + 8 * 86_400);
+    expect((await get(github, value.rid as string)).status).toBe(404);
+  });
+});
+
+describe("rendering", () => {
+  it("fences the report longer than any backticks in it", () => {
+    const r = parse(report({ body: "a ```` b\n```\n@someone #12 <b>x</b>" }));
+    if (typeof r === "string") throw new Error(r);
+    const body = issueBody(r);
+    expect(body).toContain("`````text\n");
+    expect(body.trimEnd().split("\n").at(-3)).toBe("`````");
+  });
+
+  it("keeps titles to plain short text", () => {
+    expect(titleText("hi‮ @team #1 `x`\n<b>", 60)).toBe("hi team 1 x b");
+    expect(titleText("word ".repeat(30), 20)).toBe("word word word word...");
+    const r = parse(report({ summary: "" }));
+    if (typeof r === "string") throw new Error(r);
+    expect(title(r)).toBe("[Connection] Problem report");
+  });
+
+  it("merges lists newest last without repeats", () => {
+    expect(merge(["a", "b"], ["b", "c"])).toEqual(["a", "b", "c"]);
+  });
+});
+
+describe("the GitHub app key", () => {
+  it("signs a token with a PKCS#1 key as GitHub hands it out", async () => {
+    const pair = (await crypto.subtle.generateKey(
+      { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const der = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
+    // PKCS#8 wraps PKCS#1 in an OCTET STRING after a fixed 26-byte prefix for 2048-bit keys.
+    const pkcs1 = der.slice(26);
+    const pem = (label: string, bytes: Uint8Array) =>
+      `-----BEGIN ${label}-----\n${btoa(String.fromCharCode(...bytes)).replace(/(.{64})/g, "$1\n")}\n-----END ${label}-----\n`;
+    expect(pkcs8(pem("RSA PRIVATE KEY", pkcs1))).toEqual(der);
+    expect(pkcs8(pem("PRIVATE KEY", der))).toEqual(der);
+
+    const jwt = await appJwt("5845100", pem("RSA PRIVATE KEY", pkcs1), NOW);
+    const [head, claims, sig] = jwt.split(".");
+    const decode = (s: string) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+    expect(JSON.parse(new TextDecoder().decode(decode(claims)))).toEqual({ iat: NOW - 60, exp: NOW + 540, iss: "5845100" });
+    const ok = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      pair.publicKey,
+      decode(sig),
+      new TextEncoder().encode(`${head}.${claims}`),
+    );
+    expect(ok).toBe(true);
+  });
+});
+
+const KEY = "a".repeat(64);
+
+async function sendReply(
+  github: GitHub,
+  rid: string,
+  value: unknown,
+  opts: { proof?: string | null; now?: number } = {},
+): Promise<Response> {
+  const text = JSON.stringify(value);
+  const now = opts.now ?? NOW;
+  const proof =
+    opts.proof === undefined ? await solve(hex(await sha256(text)), BITS, now) : opts.proof;
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (proof !== null) headers["x-proof"] = proof;
+  return handle(
+    new Request(`https://r.example/v1/report/${rid}/reply`, { method: "POST", headers, body: text }),
+    env,
+    github,
+    now,
+  );
+}
+
+describe("replies from the app", () => {
+  it("posts the reporter's answer on the issue with the key that came with the report", async () => {
+    const github = new FakeGitHub();
+    const value = report({ reply_hash: hex(await sha256(KEY)) });
+    expect((await post(github, value)).status).toBe(200);
+    const res = await sendReply(github, value.rid as string, { key: KEY, text: "Yes, every time I lock the phone." });
+    expect(res.status).toBe(200);
+    const [comment] = Array.from(github.comments.values());
+    expect(comment.issue).toBe(100);
+    expect(comment.body).toContain("> Yes, every time I lock the phone.");
+    expect(comment.body).toContain(`<!-- nectarlink-reply rid=${value.rid} -->`);
+  });
+
+  it("refuses a wrong key, an unknown report, or one sent without a key, all alike", async () => {
+    const github = new FakeGitHub();
+    const withKey = report({ reply_hash: hex(await sha256(KEY)) });
+    const withoutKey = report();
+    await post(github, withKey);
+    await post(github, withoutKey);
+    for (const [rid, key] of [
+      [withKey.rid, "b".repeat(64)],
+      ["unknownrid000000000", KEY],
+      [withoutKey.rid, KEY],
+    ]) {
+      expect((await sendReply(github, rid as string, { key, text: "hi" })).status).toBe(404);
+    }
+    expect(github.comments.size).toBe(0);
+  });
+
+  it("checks the proof, the key's shape and the text before anything else", async () => {
+    const github = new FakeGitHub();
+    const value = report({ reply_hash: hex(await sha256(KEY)) });
+    await post(github, value);
+    const rid = value.rid as string;
+    expect((await sendReply(github, rid, { key: KEY, text: "hi" }, { proof: null })).status).toBe(403);
+    expect((await sendReply(github, rid, { key: "short", text: "hi" })).status).toBe(400);
+    expect((await sendReply(github, rid, { key: KEY, text: "   " })).status).toBe(400);
+    expect((await sendReply(github, rid, { key: KEY, text: "x".repeat(2001) })).status).toBe(400);
+    expect(github.comments.size).toBe(0);
+  });
+
+  it("takes ten replies a day on one report", async () => {
+    const github = new FakeGitHub();
+    const value = report({ reply_hash: hex(await sha256(KEY)) });
+    await post(github, value);
+    for (let i = 0; i < 10; i++) {
+      expect((await sendReply(github, value.rid as string, { key: KEY, text: `reply ${i}` })).status).toBe(200);
+    }
+    expect((await sendReply(github, value.rid as string, { key: KEY, text: "one more" })).status).toBe(429);
+  });
+
+  it("enforces the daily reply limit across concurrent requests and releases quota on failure", async () => {
+    const github = new FakeGitHub();
+    const value = report({ reply_hash: hex(await sha256(KEY)) });
+    await post(github, value);
+    const rid = value.rid as string;
+
+    // A failed GitHub call returns 503 and releases its reserved slot.
+    github.down = true;
+    expect((await sendReply(github, rid, { key: KEY, text: "will fail" })).status).toBe(503);
+    const afterFail = await env.DB.prepare("SELECT count FROM replies WHERE rid = ?1")
+      .bind(rid)
+      .first<{ count: number }>();
+    expect(afterFail?.count).toBe(0);
+
+    // Nine replies succeed sequentially, leaving one slot for three concurrent replies.
+    github.down = false;
+    for (let i = 0; i < 9; i++) {
+      expect((await sendReply(github, rid, { key: KEY, text: `reply ${i}` })).status).toBe(200);
+    }
+    github.delayMs = 10;
+    const reqs = await Promise.all(
+      [0, 1, 2].map(async (i) => {
+        const text = JSON.stringify({ key: KEY, text: `concurrent ${i}` });
+        const proof = await solve(hex(await sha256(text)), BITS, NOW);
+        return new Request(`https://r.example/v1/report/${rid}/reply`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-proof": proof },
+          body: text,
+        });
+      }),
+    );
+    const responses = await Promise.all(reqs.map((req) => handle(req, env, github, NOW)));
+    expect(responses.map((r) => r.status).sort((a, b) => a - b)).toEqual([200, 429, 429]);
+    expect(github.comments.size).toBe(10);
+  });
+
+  it("counts a repeat without adding another reply key", async () => {
+    const github = new FakeGitHub();
+    const first = report({ kind: "crash", sig: "abcdef012345" });
+    await post(github, first);
+    const again = report({ kind: "crash", sig: "abcdef012345", reply_hash: hex(await sha256(KEY)) });
+    expect((await post(github, again)).status).toBe(200);
+    expect((await sendReply(github, again.rid as string, { key: KEY, text: "It happens at start." })).status).toBe(
+      404,
+    );
+    expect(Array.from(github.comments.values()).some((c) => c.body.includes("nectarlink-reply"))).toBe(false);
+  });
+
+  it("rejects a malformed reply_hash on the report", async () => {
+    const github = new FakeGitHub();
+    expect((await post(github, report({ reply_hash: "nothex" }))).status).toBe(400);
+  });
+
+  it("quotes the reply so it can't mention anyone or link issues", () => {
+    const body = replyBody("r1", "@thtbee see #12\n\n<b>bold</b>");
+    expect(body).not.toMatch(/@thtbee/);
+    expect(body).not.toMatch(/#12/);
+    expect(body).toContain("&lt;b>");
+    expect(body.split("\n").slice(2, 5)).toEqual(["> @​thtbee see #​12", ">", "> &lt;b>bold&lt;/b>"]);
+  });
+
+  it("defuses markdown links, images, URLs and www references while keeping round-trip text intact", () => {
+    const original = "See [docs](https://example.com/a), ![img](http://example.com/b.png), www.example.com and WWW.Example.org";
+    const body = replyBody("r1", original);
+    expect(body).not.toContain("](");
+    expect(body).not.toContain("![");
+    expect(body).not.toContain("://");
+    expect(body).not.toMatch(/www\./i);
+    const quotedLines = body
+      .split("\n")
+      .filter((line) => line.startsWith(">"))
+      .map((line) => line.replace(/^> ?/, "").replace(/\u200b/g, ""))
+      .join("\n");
+    expect(quotedLines).toBe(original);
+  });
+
+  it("leaves no link definitions or character references, and reads back the same", () => {
+    const original = "[a]: https://example.com/x\nsee [a], &commat;thtbee & co";
+    const body = replyBody("r1", original);
+    expect(body).not.toContain("]:");
+    expect(body).not.toMatch(/&(?!\u200b|lt;)/);
+    const read = body
+      .split("\n")
+      .filter((line) => line.startsWith(">"))
+      .map((line) => line.replace(/^> ?/, "").replace(/\u200b/g, ""))
+      .join("\n");
+    expect(read).toBe(original);
+  });
+});

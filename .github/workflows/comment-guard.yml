@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Comment guard
+
+# Removes texts from people outside the project that tell readers to paste a
+# command which downloads and runs a program, and warns the thread once
+# (.github/scripts/comment_guard.py). These events run this file as it is on
+# main and never check out anything the writer can change, a pull request's
+# code included; the text is only read from the event, never put into a shell
+# command.
+on:
+  issue_comment:
+    types: [created, edited]
+  discussion_comment:
+    types: [created, edited]
+  issues:
+    types: [opened, edited]
+  discussion:
+    types: [created, edited]
+  pull_request_target:
+    types: [opened, edited]
+
+permissions:
+  contents: read
+  issues: write
+  discussions: write
+  pull-requests: write
+
+jobs:
+  guard:
+    name: Comment guard
+    # The project's own comments never need checking: skip the owner and
+    # maintainers, so the guard only runs for people outside the project
+    # (and the reports app, which posts reporters' words).
+    if: >-
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+        github.event.comment.author_association || github.event.pull_request.author_association ||
+        github.event.discussion.author_association || github.event.issue.author_association || 'NONE')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Main, also for a pull request.
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Remove download-and-run commands
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/comment_guard.py

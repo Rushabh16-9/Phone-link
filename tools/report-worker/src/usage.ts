@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The daily count: once a day each install says which version and platform
+// it is and how its features did. Each report is added to daily totals and
+// thrown away; the totals are read on /stats.
+//
+// From 0.1.7 it also carries `id`: 128 random bits the install made only for
+// this count. To count distinct installs, a keyed hash of it (HMAC-SHA256 with
+// the COUNT_KEY secret, never the ID itself) is kept per day, platform and
+// channel, in a table of its own with nothing else in it, for 30 days.
+
+import type { Env } from "./index";
+import { hex, sha256, verify } from "./pow";
+
+/** Zero bits the daily report's proof needs: a few milliseconds. */
+export const PING_BITS = 16;
+const MAX_PING = 8 * 1024;
+/** Daily reports from one address (households and offices share one). */
+const PER_SENDER = 20;
+const KEEP_DAYS = 400;
+
+const PLATFORMS = ["windows", "linux", "macos", "android"];
+const CHANNELS = ["stable", "nightly", "dev"];
+const CANARY = /^\d{1,3}\.\d{1,3}\.\d{1,4}-nightly\.\d{1,10}\+canary\.[a-f0-9]{7}$/;
+const VERSION = /^\d{1,3}\.\d{1,3}\.\d{1,4}(-[0-9A-Za-z.]{1,20})?$/;
+const TEXT = /^[0-9A-Za-z ._()+/-]{0,60}$/;
+const NAME = /^[a-z][a-z0-9_]{0,23}$/;
+/** An install's count ID: 128 random bits, lowercase hex. */
+const ID = /^[0-9a-f]{32}$/;
+/** Days of install hashes kept: today and the 29 before. */
+export const INSTALL_DAYS = 30;
+
+export interface Ping {
+  app: string;
+  channel: string;
+  platform: string;
+  os: string;
+  hardware: string;
+  features: Record<string, Record<string, number>>;
+  /** The install's count ID; apps before 0.1.7 send none. */
+  id?: string;
+}
+
+export function parsePing(value: unknown): Ping | string {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return "not an object";
+  const v = value as Record<string, unknown>;
+  if (v.v !== 1) return "v";
+  if (typeof v.app !== "string" || (!VERSION.test(v.app) && !CANARY.test(v.app))) return "app";
+  if (typeof v.channel !== "string" || !CHANNELS.includes(v.channel)) return "channel";
+  if (typeof v.platform !== "string" || !PLATFORMS.includes(v.platform)) return "platform";
+  if (typeof v.os !== "string" || !TEXT.test(v.os)) return "os";
+  const hardware = v.hardware ?? "";
+  if (typeof hardware !== "string" || !TEXT.test(hardware)) return "hardware";
+  if (v.id !== undefined && (typeof v.id !== "string" || !ID.test(v.id))) return "id";
+  const features: Record<string, Record<string, number>> = {};
+  const raw = v.features ?? {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return "features";
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > 16) return "features";
+  for (const [feature, codes] of entries) {
+    if (!NAME.test(feature) || typeof codes !== "object" || codes === null || Array.isArray(codes)) return "features";
+    const list = Object.entries(codes as Record<string, unknown>);
+    if (list.length > 16) return "features";
+    features[feature] = {};
+    for (const [code, n] of list) {
+      if (!NAME.test(code) || typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 100_000) return "features";
+      features[feature][code] = n;
+    }
+  }
+  const ping: Ping = { app: v.app, channel: CANARY.test(v.app) ? "canary" : v.channel, platform: v.platform, os: v.os.trim(), hardware: hardware.trim(), features };
+  if (typeof v.id === "string") ping.id = v.id;
+  return ping;
+}
+
+/** The install's count ID as it's kept: HMAC-SHA256 with the COUNT_KEY secret, hex. */
+export async function installHash(key: string, id: string): Promise<string> {
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const hmac = await crypto.subtle.importKey("raw", encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(new Uint8Array(await crypto.subtle.sign("HMAC", hmac, encode(id))));
+}
+
+/** The sender's address hashed with today's random salt, which is deleted tomorrow. */
+export async function senderHash(env: Env, day: string, ip: string): Promise<string> {
+  const fresh = hex(crypto.getRandomValues(new Uint8Array(32)));
+  await env.DB.prepare("INSERT OR IGNORE INTO salts (day, salt) VALUES (?1, ?2)").bind(day, fresh).run();
+  const row = await env.DB.prepare("SELECT salt FROM salts WHERE day = ?1").bind(day).first<{ salt: string }>();
+  return hex(await sha256(`${row?.salt ?? fresh}|${ip}`));
+}
+
+export async function receivePing(request: Request, env: Env, now: number): Promise<Response> {
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (declared > MAX_PING) return json(413, { error: "size" });
+  const raw = new Uint8Array(await request.arrayBuffer());
+  if (raw.length > MAX_PING) return json(413, { error: "size" });
+  const proofBits = Math.min(PING_BITS, Number(env.POW_BITS));
+  if (!(await verify(request.headers.get("x-proof"), hex(await sha256(raw)), proofBits, now))) {
+    return json(403, { error: "proof" });
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(raw));
+  } catch {
+    return json(400, { error: "json" });
+  }
+  const ping = parsePing(value);
+  if (typeof ping === "string") return json(400, { error: ping });
+
+  const day = new Date(now * 1000).toISOString().slice(0, 10);
+  const sender = await senderHash(env, day, request.headers.get("cf-connecting-ip") ?? "");
+  const seen = await env.DB.prepare("SELECT count FROM pingers WHERE day = ?1 AND hash = ?2")
+    .bind(day, sender)
+    .first<{ count: number }>();
+  if ((seen?.count ?? 0) >= PER_SENDER) return new Response(null, { status: 204 });
+
+  const statements = [
+    env.DB.prepare(
+      "INSERT INTO pingers (day, hash, count) VALUES (?1, ?2, 1) ON CONFLICT (day, hash) DO UPDATE SET count = count + 1",
+    ).bind(day, sender),
+    env.DB.prepare(
+      `INSERT INTO usage (day, platform, app, channel, os, hardware, count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
+       ON CONFLICT (day, platform, app, channel, os, hardware) DO UPDATE SET count = count + 1`,
+    ).bind(day, ping.platform, ping.app, ping.channel, ping.os, ping.hardware),
+  ];
+  // Only to count distinct installs: its own table, nothing from the
+  // sender or the rest of the report beside it.
+  if (ping.id !== undefined && env.COUNT_KEY) {
+    statements.push(
+      env.DB.prepare("INSERT OR IGNORE INTO installs (day, platform, channel, hash) VALUES (?1, ?2, ?3, ?4)").bind(
+        day,
+        ping.platform,
+        ping.channel,
+        await installHash(env.COUNT_KEY, ping.id),
+      ),
+    );
+  }
+  // All of this report's feature counts in one write: D1's free plan counts
+  // every row written, and one row per feature and code made a report cost
+  // ten or more.
+  const counts = featureCounts(ping.features);
+  if (Object.keys(counts).length > 0) {
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO feature_counts (day, platform, counts) VALUES (?1, ?2, ?3)
+         ON CONFLICT (day, platform) DO UPDATE SET counts = (
+           SELECT json_group_object(key, total) FROM (
+             SELECT key, SUM(value) AS total FROM (
+               SELECT key, value FROM json_each(feature_counts.counts)
+               UNION ALL
+               SELECT key, value FROM json_each(excluded.counts)
+             ) GROUP BY key
+           )
+         )`,
+      ).bind(day, ping.platform, JSON.stringify(counts)),
+    );
+  }
+  await env.DB.batch(statements);
+  return new Response(null, { status: 204 });
+}
+
+/** A report's feature counts as one flat object, "feature/code" to count, without zeros. */
+export function featureCounts(features: Ping["features"]): Record<string, number> {
+  const flat: Record<string, number> = {};
+  for (const [feature, codes] of Object.entries(features)) {
+    for (const [code, n] of Object.entries(codes)) {
+      if (n > 0) flat[`${feature}/${code}`] = n;
+    }
+  }
+  return flat;
+}
+
+export function sweepUsage(env: Env, now: number): D1PreparedStatement[] {
+  const today = new Date(now * 1000).toISOString().slice(0, 10);
+  const oldest = new Date((now - KEEP_DAYS * 86_400) * 1000).toISOString().slice(0, 10);
+  const oldestInstall = new Date((now - (INSTALL_DAYS - 1) * 86_400) * 1000).toISOString().slice(0, 10);
+  return [
+    env.DB.prepare("DELETE FROM pingers WHERE day <> ?1").bind(today),
+    env.DB.prepare("DELETE FROM usage WHERE day < ?1").bind(oldest),
+    env.DB.prepare("DELETE FROM feature_day WHERE day < ?1").bind(oldest),
+    env.DB.prepare("DELETE FROM feature_counts WHERE day < ?1").bind(oldest),
+    env.DB.prepare("DELETE FROM installs WHERE day < ?1").bind(oldestInstall),
+  ];
+}
+
+// ---- The stats page ----
+
+/** Whether `given` is the stats key, compared in constant time. */
+export async function isStatsKey(env: Env, given: string | null): Promise<boolean> {
+  if (!env.STATS_KEY || !given) return false;
+  const [a, b] = [await sha256(env.STATS_KEY), await sha256(given)];
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+interface Row {
+  [key: string]: string | number;
+}
+
+export async function statsPage(env: Env, now: number): Promise<Response> {
+  const day = (offset: number) => new Date((now - offset * 86_400) * 1000).toISOString().slice(0, 10);
+  const [today, yesterday, week, month] = [day(0), day(1), day(7), day(30)];
+  const all = async (sql: string, ...args: unknown[]) =>
+    (await env.DB.prepare(sql).bind(...args).all<Row>()).results;
+
+  const daily = await all(
+    "SELECT day, platform, SUM(count) AS n FROM usage WHERE day >= ?1 GROUP BY day, platform ORDER BY day",
+    month,
+  );
+  const average = async (from: string) =>
+    (await all("SELECT SUM(count) AS n, COUNT(DISTINCT day) AS days FROM usage WHERE day >= ?1 AND day < ?2", from, today))[0];
+  const [avg7, avg30] = [await average(week), await average(month)];
+  const latest = (await all("SELECT MAX(day) AS d FROM usage WHERE day < ?1", today))[0]?.d ?? yesterday;
+  const by = (column: string) =>
+    all(`SELECT ${column} AS name, SUM(count) AS n FROM usage WHERE day = ?1 GROUP BY ${column} ORDER BY n DESC LIMIT 25`, latest);
+  const [platforms, versions, systems, hardware] = [await by("platform"), await by("app"), await by("os"), await by("hardware")];
+  // Distinct installs, by the hashes of their count IDs (0.1.7 and later).
+  const installsFrom = day(INSTALL_DAYS - 1);
+  const installsDaily = await all(
+    "SELECT day, platform, channel, COUNT(*) AS n FROM installs WHERE day >= ?1 GROUP BY day, platform, channel ORDER BY day DESC",
+    installsFrom,
+  );
+  const installsMonth = await all(
+    "SELECT platform, channel, COUNT(DISTINCT hash) AS n FROM installs WHERE day >= ?1 GROUP BY platform, channel ORDER BY n DESC",
+    installsFrom,
+  );
+  const installsMonthTotal = Number(
+    (await all("SELECT COUNT(DISTINCT hash) AS n FROM installs WHERE day >= ?1", installsFrom))[0]?.n ?? 0,
+  );
+  const installsOn = (d: string, platform?: string, channel?: string) =>
+    installsDaily
+      .filter((r) => r.day === d && (platform === undefined || (r.platform === platform && r.channel === channel)))
+      .reduce((sum, r) => sum + Number(r.n), 0);
+  const installRows: Row[] = installsMonth.map((r) => ({
+    platform: r.platform,
+    channel: r.channel,
+    day: installsOn(String(latest), String(r.platform), String(r.channel)),
+    month: r.n,
+  }));
+  const installDays: Row[] = Array.from(new Set(installsDaily.map((r) => String(r.day)))).map((d) => ({
+    day: d,
+    n: installsOn(d),
+    split: installsDaily
+      .filter((r) => r.day === d)
+      .map((r) => `${r.platform} ${r.channel} ${r.n}`)
+      .join(", "),
+  }));
+
+  const failing = await all(
+    // Counts from before feature_counts are in feature_day; both are added up.
+    `SELECT platform, feature, code, SUM(count) AS n FROM (
+       SELECT platform, feature, code, count FROM feature_day WHERE day >= ?1
+       UNION ALL
+       SELECT f.platform, substr(j.key, 1, instr(j.key, '/') - 1) AS feature,
+              substr(j.key, instr(j.key, '/') + 1) AS code, j.value AS count
+       FROM feature_counts f, json_each(f.counts) j WHERE f.day >= ?1
+     )
+     WHERE code NOT IN ('ok', 'lan', 'usb', 'relay', 'cancelled')
+     GROUP BY platform, feature, code ORDER BY n DESC LIMIT 30`,
+    week,
+  );
+
+  const days = Array.from(new Set(daily.map((r) => String(r.day))));
+  const platformsSeen = Array.from(new Set(daily.map((r) => String(r.platform)))).sort();
+  const total = (d: string) => daily.filter((r) => r.day === d).reduce((s, r) => s + Number(r.n), 0);
+  const peak = Math.max(1, ...days.map(total));
+  const perDay = (r: Row | undefined) =>
+    r && Number(r.days) > 0 ? Math.round(Number(r.n) / Number(r.days)).toLocaleString("en") : "–";
+
+  const bars = days
+    .map((d) => {
+      const n = total(d);
+      const split = platformsSeen.map((p) => `${p} ${daily.find((r) => r.day === d && r.platform === p)?.n ?? 0}`).join(", ");
+      return `<div class="bar" title="${esc(`${d}: ${n} (${split})`)}"><span style="height:${Math.max(2, (n / peak) * 100)}%"></span><em>${esc(d.slice(5))}</em></div>`;
+    })
+    .join("");
+
+  const table = (title: string, rows: Row[], columns: [string, string][]) => `
+    <section><h2>${esc(title)}</h2>${
+      rows.length === 0
+        ? `<p class="none">Nothing yet.</p>`
+        : `<table><thead><tr>${columns.map(([, label]) => `<th>${esc(label)}</th>`).join("")}</tr></thead><tbody>${rows
+            .map((r) => `<tr>${columns.map(([key]) => `<td>${esc(String(r[key] ?? ""))}</td>`).join("")}</tr>`)
+            .join("")}</tbody></table>`
+    }</section>`;
+
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>NectarLink stats</title><style>
+:root{--bg:#fbf8f2;--fg:#1d1b16;--muted:#6b665b;--line:#e4dfd3;--accent:#c27c0e}
+@media (prefers-color-scheme:dark){:root{--bg:#161512;--fg:#ece7dc;--muted:#a49e91;--line:#2e2b25;--accent:#f0a93a}}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:24px;margin:0 0 4px}h2{font-size:16px;margin:28px 0 8px}
+.sub,.none,em{color:var(--muted)}.none{margin:0}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-top:20px}
+.tile{border:1px solid var(--line);border-radius:12px;padding:12px 14px}.tile b{display:block;font-size:26px}
+.chart{display:flex;align-items:flex-end;gap:3px;height:160px;border-bottom:1px solid var(--line);overflow-x:auto}
+.bar{flex:1 0 14px;display:flex;flex-direction:column;justify-content:flex-end;height:100%;position:relative}
+.bar span{background:var(--accent);border-radius:3px 3px 0 0;display:block}
+.bar em{font-size:10px;font-style:normal;text-align:center;position:absolute;bottom:-18px;width:100%}
+.chart+p{margin-top:24px}table{border-collapse:collapse;width:100%}
+td,th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:500}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:0 24px}
+</style></head><body><main>
+<h1>NectarLink stats</h1>
+<p class="sub">Installs that sent their daily count. Devices count once a day, and a week's numbers are a daily average. Installs are told apart by the random ID made for this count (0.1.7 and later), kept as a keyed hash for 30 days; a reinstall makes a new one.</p>
+<div class="tiles">
+  <div class="tile"><em>${esc(String(latest))}</em><b>${total(String(latest)).toLocaleString("en")}</b>devices</div>
+  <div class="tile"><em>Last 7 days</em><b>${perDay(avg7)}</b>a day on average</div>
+  <div class="tile"><em>Last 30 days</em><b>${perDay(avg30)}</b>a day on average</div>
+  <div class="tile"><em>Today so far</em><b>${total(today).toLocaleString("en")}</b>devices</div>
+  <div class="tile"><em>Installs on ${esc(String(latest))}</em><b>${installsOn(String(latest)).toLocaleString("en")}</b>distinct</div>
+  <div class="tile"><em>Installs, last ${INSTALL_DAYS} days</em><b>${installsMonthTotal.toLocaleString("en")}</b>distinct</div>
+</div>
+<h2>Devices a day, last 30 days</h2>
+<div class="chart">${bars || `<p class="none">Nothing yet.</p>`}</div>
+<p class="sub">Hover a bar for the split by platform.</p>
+<div class="grid">
+${table(`Platforms on ${latest}`, platforms, [["name", "Platform"], ["n", "Devices"]])}
+${table(`Versions on ${latest}`, versions, [["name", "Version"], ["n", "Devices"]])}
+${table(`Systems on ${latest}`, systems, [["name", "OS"], ["n", "Devices"]])}
+${table(`Phones and graphics on ${latest}`, hardware, [["name", "Model or GPU"], ["n", "Devices"]])}
+</div>
+<div class="grid">
+${table(`Distinct installs by platform and channel`, installRows, [["platform", "Platform"], ["channel", "Channel"], ["day", `On ${latest}`], ["month", `Last ${INSTALL_DAYS} days`]])}
+${table("Distinct installs a day", installDays, [["day", "Day"], ["n", "Installs"], ["split", "Platform and channel"]])}
+</div>
+${table("What failed most, last 7 days", failing, [["platform", "Platform"], ["feature", "Feature"], ["code", "Outcome"], ["n", "Times"]])}
+</main></body></html>`;
+  return new Response(html, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-robots-tag": "noindex",
+      "referrer-policy": "no-referrer",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+    },
+  });
+}
+
+function esc(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c);
+}
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+  });
+}

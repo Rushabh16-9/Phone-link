@@ -1,0 +1,710 @@
+// SPDX-License-Identifier: MPL-2.0
+//! One authenticated session with a paired device: the hello handshake, the
+//! control stream, request/response correlation and the heartbeat.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use iroh::endpoint::{Connection, PathEventStream, RecvStream, SendStream, VarInt};
+use nectarlink_protocol::{
+    DeviceId, Envelope, ErrorCode, MAX_FRAME_PREFIX_LEN, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    ProtocolError, encode_frame_prefix, messages::*, negotiate_version, read_frame, read_frame_buf,
+    write_frame,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    Error, Result,
+    error::Side,
+    events::{ConnectionPath, LinkState, NodeEvent},
+    node::Shared,
+};
+
+#[path = "wake.rs"]
+pub(crate) mod wake;
+
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the round-trip time shown for a peer is brought up to date.
+/// A link that dropped is QUIC's to notice too (`IDLE_TIMEOUT` in node/mod.rs).
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+/// How often each side looks for a sign of life from the other. Packets that
+/// arrived since the last look, QUIC's keepalives included, are one, so a
+/// healthy link sends no pings of its own: those only added packets to what
+/// QUIC already sends. A window with nothing is probed with a ping, as
+/// before. It must be clearly longer than QUIC's keep-alive interval
+/// (`KEEP_ALIVE_INTERVAL` in node/mod.rs): a keepalive comes a little after 5 s,
+/// and a window of exactly 5 s sometimes caught none and pinged for nothing.
+/// A peer that's gone is found in about 11.5 to 18.5 s (one silent window,
+/// then the 3 s ping and its 1.5 s retry), as before.
+const EVIDENCE_WINDOW: Duration = Duration::from_secs(7);
+const _: () = assert!(EVIDENCE_WINDOW.as_millis() >= crate::node::KEEP_ALIVE_INTERVAL.as_millis() + 2000);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(3000);
+const HEARTBEAT_RETRY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long a newly selected path stays in place before `LinkChanged` is
+/// emitted, so brief flapping during a network switch doesn't spam the UI.
+const PATH_CHANGE_DEBOUNCE: Duration = Duration::from_millis(150);
+const OUTBOX_CAPACITY: usize = 256;
+
+/// QUIC close code used when a duplicate connection is dropped.
+pub(crate) const CLOSE_DUPLICATE: u32 = 100;
+/// QUIC close code for a normal shutdown.
+pub(crate) const CLOSE_NORMAL: u32 = 0;
+
+mod dispatch;
+mod handshake;
+mod paths;
+mod streams;
+
+use dispatch::*;
+pub(crate) use handshake::*;
+pub use paths::*;
+pub(crate) use streams::*;
+
+/// A live session. Cheap to share; dropping the last handle does not close
+/// the connection (call [`Session::close`]).
+/// Runs a session's end once its task is over, normally or by a panic: cancels its
+/// work, fails the requests still waiting, then `on_end`.
+///
+/// A task dropped unfinished without a panic means the runtime is shutting down: then
+/// only its work is cancelled, since `on_end` starts more work, which can't run then.
+struct SessionEnd<F: FnOnce(Arc<Session>)> {
+    session: Option<Arc<Session>>,
+    on_end: Option<F>,
+    finished: bool,
+}
+
+impl<F: FnOnce(Arc<Session>)> Drop for SessionEnd<F> {
+    fn drop(&mut self) {
+        let (Some(s), Some(on_end)) = (self.session.take(), self.on_end.take()) else { return };
+        s.cancel.cancel();
+        // Fail any requests still waiting for a reply.
+        s.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let panicked = std::thread::panicking();
+        if !self.finished && !panicked {
+            return;
+        }
+        if panicked {
+            tracing::error!(peer = %s.peer.short(), "session ended by a panic");
+        } else {
+            tracing::debug!(peer = %s.peer.short(), "session ended");
+        }
+        on_end(s);
+    }
+}
+
+/// Numbers sessions in the order they're made, process-wide ([`Session::epoch`]).
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct Session {
+    pub peer: DeviceId,
+    /// From this connection's hello, not a previous connection's saved capabilities.
+    pub clip_no_history: bool,
+    /// This session's number: a session that replaces another, even on the
+    /// same path with no "offline" between, has a different one
+    /// ([`crate::Node::session_epoch`]).
+    pub(crate) epoch: u64,
+    /// Who opened the connection; used to resolve duplicate connections.
+    pub dialer: DeviceId,
+    pub conn: Connection,
+    pub(crate) ring_command: tokio::sync::Mutex<()>,
+    outbox: mpsc::Sender<Envelope>,
+    pending: Mutex<HashMap<u64, Waiter>>,
+    next_id: AtomicU64,
+    rtt_ms: AtomicU32,
+    /// Heartbeat pings sent on this session ([`Node::heartbeat_pings`]).
+    pub(crate) heartbeat_pings: std::sync::atomic::AtomicU64,
+    pub(crate) started: Instant,
+    last_rx_ms: AtomicU64,
+    usb_bridge_ports: Arc<Mutex<HashMap<u16, DeviceId>>>,
+    usb_peers: Arc<Mutex<HashMap<DeviceId, (std::net::SocketAddr, CancellationToken)>>>,
+    bt_bridge_ports: Arc<Mutex<HashSet<u16>>>,
+    /// This device's networks, to tell a USB network path ([`Session::path`]).
+    local_nets: Arc<crate::usb_net::LocalNetworks>,
+    /// Serializes notification snapshots, posts, removals, and hold changes on
+    /// this session so `sent_icons`/`sent_pictures` and hold state match the
+    /// order frames hit the control stream.
+    pub(crate) notify_send: tokio::sync::Mutex<()>,
+    /// Apps whose notification icon this peer already got.
+    sent_icons: crate::notifications::SentIcons,
+    /// Phone side: a fingerprint of the picture and avatars this peer last
+    /// got with each notification, by key.
+    sent_pictures: crate::notifications::SentPictures,
+    /// Serializes media snapshots and remembers the artwork queued for this device.
+    pub(crate) sent_art: tokio::sync::Mutex<crate::media::SentArt>,
+    /// This peer asked for no notifications for now. Ends with the session: a
+    /// PC that's still locked says so again when it reconnects.
+    notifications_held: std::sync::atomic::AtomicBool,
+    /// Phone side: this phone holds its notifications for this PC while it's
+    /// away from it (`crate::proximity`), apart from the PC's own hold.
+    proximity_held: std::sync::atomic::AtomicBool,
+    /// What the control stream carried, by message type ([`crate::traffic`]).
+    pub(crate) traffic: crate::traffic::Traffic,
+    /// Lets the session's task run ([`Session::start`]).
+    registered: tokio::sync::Notify,
+    pub(crate) cancel: CancellationToken,
+    /// Tests only (`test-support`): the first code and reason this side closed
+    /// the session with ([`Session::close`]), which QUIC doesn't keep for a
+    /// local close.
+    #[cfg(feature = "test-support")]
+    closed_with: Mutex<Option<(u32, String)>>,
+}
+
+/// A request waiting for its reply.
+struct Waiter {
+    reply: oneshot::Sender<Envelope>,
+    /// Set (under the `pending` lock) once the writer takes the request to
+    /// write it on the stream. From then on it may reach the peer.
+    taken: Arc<AtomicBool>,
+}
+
+struct PendingReply<'a> {
+    session: &'a Session,
+    id: u64,
+    taken: Arc<AtomicBool>,
+    cancel_unlock: bool,
+    done: bool,
+}
+
+impl PendingReply<'_> {
+    /// Stops waiting and says whether the request may have reached the peer.
+    /// One the writer hadn't taken yet never goes out after this: with its
+    /// waiter gone, the writer leaves it out.
+    fn finish(&mut self) -> bool {
+        if self.done {
+            return self.taken.load(Ordering::Relaxed);
+        }
+        self.done = true;
+        let (unanswered, sent) = {
+            let mut pending = self.session.pending.lock().unwrap_or_else(|e| e.into_inner());
+            (pending.remove(&self.id).is_some(), self.taken.load(Ordering::Relaxed))
+        };
+        if unanswered
+            && sent
+            && self.cancel_unlock
+            && let Ok(cancel) = Envelope::new(types::LINUX_UNLOCK_CANCEL, &self.id)
+            && let Err(mpsc::error::TrySendError::Full(cancel)) = self.session.outbox.try_send(cancel)
+        {
+            let outbox = self.session.outbox.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = outbox.send(cancel).await;
+                });
+            } else {
+                self.session.close(CLOSE_NORMAL, b"phone unlock cancelled");
+            }
+        }
+        sent
+    }
+}
+
+impl Drop for PendingReply<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("peer", &self.peer)
+            .field("dialer", &self.dialer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    /// Spawns the session's tasks, which wait for [`Session::start`]. `on_end`
+    /// runs once when the session ends, for any reason.
+    pub(crate) fn spawn(
+        shared: &Arc<Shared>,
+        conn: Connection,
+        dialer: DeviceId,
+        (send, recv): (SendStream, RecvStream),
+        clip_no_history: bool,
+        on_end: impl FnOnce(Arc<Session>) + Send + 'static,
+    ) -> Arc<Session> {
+        let peer = crate::device_id(&conn.remote_id());
+        // Start from QUIC's estimate (from the handshake) until the first
+        // heartbeat measures the round trip end to end.
+        let initial_rtt = conn
+            .paths()
+            .iter()
+            .find(|p| p.is_selected())
+            .map_or(0, |p| p.rtt().as_millis().min(u128::from(u32::MAX)) as u32);
+        // (`transport_rtt_ms` reads the same, once the session exists.)
+        let (outbox, outbox_rx) = mpsc::channel(OUTBOX_CAPACITY);
+        let session = Arc::new(Session {
+            peer,
+            clip_no_history,
+            epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
+            dialer,
+            conn,
+            ring_command: Default::default(),
+            outbox,
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            rtt_ms: AtomicU32::new(initial_rtt),
+            heartbeat_pings: std::sync::atomic::AtomicU64::new(0),
+            started: Instant::now(),
+            last_rx_ms: AtomicU64::new(0),
+            usb_bridge_ports: shared.usb_bridge_ports.clone(),
+            usb_peers: shared.usb_peers.clone(),
+            bt_bridge_ports: shared.bt_bridge_ports.clone(),
+            local_nets: shared.local_nets.clone(),
+            notify_send: Default::default(),
+            sent_icons: Default::default(),
+            sent_pictures: Default::default(),
+            sent_art: Default::default(),
+            notifications_held: Default::default(),
+            proximity_held: Default::default(),
+            traffic: Default::default(),
+            registered: tokio::sync::Notify::new(),
+            cancel: shared.cancel.child_token(),
+            #[cfg(feature = "test-support")]
+            closed_with: Mutex::new(None),
+        });
+
+        let weak = Arc::downgrade(shared);
+        let s = session.clone();
+        tokio::spawn(async move {
+            let cancel = s.cancel.clone();
+            // Ends the session however this task ends: normally, or by a panic in one of
+            // its parts, which would otherwise leave a dead session registered as live.
+            let mut end = SessionEnd { session: Some(s.clone()), on_end: Some(on_end), finished: false };
+            let started = tokio::select! {
+                _ = s.registered.notified() => true,
+                _ = cancel.cancelled() => false,
+                _ = s.conn.closed() => false,
+            };
+            if started {
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = writer(&s, send, outbox_rx, &weak) => {}
+                    _ = reader(&s, recv, &weak) => {}
+                    _ = report_traffic(&s) => {}
+                    _ = heartbeat(&s, &weak) => {}
+                    _ = watch_paths(&s, &weak) => {}
+                    _ = streams(&s, &weak) => {}
+                    _ = datagrams(&s, &weak) => {}
+                    _ = s.conn.closed() => {}
+                }
+            }
+            end.finished = true;
+        });
+        session
+    }
+
+    /// Lets the session run, once the node has registered it and said the
+    /// peer is online. The peer's side may have registered first and already
+    /// be sending what it sends on connect; handled earlier, those events
+    /// would come before the `LinkChanged` that says the peer is online, and
+    /// an app waiting for that would miss them.
+    pub(crate) fn start(&self) {
+        self.registered.notify_one();
+    }
+
+    pub fn rtt_ms(&self) -> u32 {
+        self.rtt_ms.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn touch_rx(&self) {
+        let elapsed = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        self.last_rx_ms.store(elapsed, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rx_since(&self, since: Instant) -> bool {
+        let since_ms = since
+            .checked_duration_since(self.started)
+            .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64);
+        self.last_rx_ms.load(Ordering::Relaxed) > since_ms
+    }
+
+    fn is_tunnel_addr(&self, addr: &std::net::SocketAddr) -> bool {
+        addr.ip().to_canonical().is_loopback()
+            && self.usb_bridge_ports.lock().unwrap_or_else(|e| e.into_inner()).get(&addr.port())
+                == Some(&self.peer)
+    }
+
+    fn is_bt_addr(&self, addr: &std::net::SocketAddr) -> bool {
+        self.is_tunnel_addr(addr)
+            && self.bt_bridge_ports.lock().unwrap_or_else(|e| e.into_inner()).contains(&addr.port())
+    }
+
+    pub(crate) fn is_usb_addr(&self, addr: &std::net::SocketAddr) -> bool {
+        self.is_tunnel_addr(addr) && !self.is_bt_addr(addr)
+    }
+
+    /// A tunnel over a USB cable (a Bluetooth link doesn't count).
+    fn has_usb_tunnel(&self) -> bool {
+        let tunnel =
+            self.usb_peers.lock().unwrap_or_else(|e| e.into_inner()).get(&self.peer).map(|(a, _)| a.port());
+        tunnel.is_some_and(|port| {
+            !self.bt_bridge_ports.lock().unwrap_or_else(|e| e.into_inner()).contains(&port)
+        })
+    }
+
+    /// Ends the USB tunnel to this peer, if it has one, so the watcher opens a new one.
+    pub(crate) fn recycle_usb_tunnel(&self) {
+        if !self.has_usb_tunnel() {
+            return;
+        }
+        let token =
+            self.usb_peers.lock().unwrap_or_else(|e| e.into_inner()).get(&self.peer).map(|(_, t)| t.clone());
+        if let Some(token) = token {
+            tracing::info!(peer = %self.peer.short(), "closing the USB tunnel of a dead session");
+            token.cancel();
+        }
+    }
+
+    pub(crate) fn uses_usb_bridge_port(&self, port: u16) -> bool {
+        self.usb_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.peer)
+            .is_some_and(|(addr, _)| addr.port() == port)
+            || self.conn.paths().iter().any(|p| {
+                matches!(
+                    p.remote_addr(),
+                    iroh::TransportAddr::Ip(addr) if addr.port() == port && self.is_tunnel_addr(addr)
+                )
+            })
+    }
+
+    /// Whether iroh can keep this session running without the tunnel at `tunnel`:
+    /// either a non-tunnel path is selected, or (when iroh has not marked any
+    /// path selected) the connection still has an open path other than `tunnel`.
+    pub(crate) fn selected_path_avoids(&self, tunnel: std::net::SocketAddr) -> bool {
+        let paths = self.conn.paths();
+        paths_avoid_tunnel(paths.iter().map(|p| (is_tunnel_path(p.remote_addr(), tunnel), p.is_selected())))
+    }
+
+    /// Whether iroh's active path is the tunnel at `tunnel`: either `tunnel` is
+    /// selected, or no path is marked selected and `tunnel` is the only open path.
+    pub(crate) fn selected_path_uses(&self, tunnel: std::net::SocketAddr) -> bool {
+        let paths = self.conn.paths();
+        paths_use_tunnel(paths.iter().map(|p| (is_tunnel_path(p.remote_addr(), tunnel), p.is_selected())))
+    }
+
+    pub(crate) fn relay_url(&self) -> Option<iroh::RelayUrl> {
+        if self.has_usb_tunnel() {
+            return None;
+        }
+        let paths = self.conn.paths();
+        let path = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next())?;
+        match path.remote_addr() {
+            iroh::TransportAddr::Relay(url) => Some(url.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the connection runs over Bluetooth now: only light messages,
+    /// no streams and no datagrams.
+    pub fn on_bluetooth(&self) -> bool {
+        // Asked for every stream and datagram: no need to tell a USB network from the LAN.
+        self.classify(false) == ConnectionPath::Bluetooth
+    }
+
+    /// The path the connection currently uses. With the USB tunnel up it's
+    /// USB, unless QUIC picked the phone's USB tethering over it (#726).
+    pub fn path(&self) -> ConnectionPath {
+        self.classify(true)
+    }
+
+    /// Whether `addr`, a path's remote address, is reached over one of this
+    /// device's USB network adapters (the phone's USB tethering).
+    fn on_usb_network(&self, addr: &iroh::TransportAddr) -> bool {
+        matches!(addr, iroh::TransportAddr::Ip(addr) if self.local_nets.on_usb_network(*addr))
+    }
+
+    /// [`Session::path`]; `usb_network` false reads a USB network as the LAN.
+    fn classify(&self, usb_network: bool) -> ConnectionPath {
+        if self.has_usb_tunnel() {
+            if usb_network
+                && self
+                    .conn
+                    .paths()
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .is_some_and(|p| self.on_usb_network(p.remote_addr()))
+            {
+                return ConnectionPath::UsbNetwork;
+            }
+            return ConnectionPath::Usb;
+        }
+        let paths = self.conn.paths();
+        let chosen = paths.iter().find(|p| p.is_selected());
+        // While iroh picks a path (as the connection opens, and again after a
+        // network change) none is selected, and the first one listed is often
+        // the relay or an address still being tried. With a Bluetooth link
+        // among them, that link is what carries the session: reading it as
+        // the LAN let heavy messages and streams onto it (#1220).
+        if chosen.is_none()
+            && !paths
+                .iter()
+                .any(|p| matches!(p.remote_addr(), iroh::TransportAddr::Ip(addr) if self.is_usb_addr(addr)))
+            && paths
+                .iter()
+                .any(|p| matches!(p.remote_addr(), iroh::TransportAddr::Ip(addr) if self.is_bt_addr(addr)))
+        {
+            return ConnectionPath::Bluetooth;
+        }
+        let selected = chosen.or_else(|| paths.iter().next());
+        match selected {
+            Some(p) if p.is_relay() => ConnectionPath::Relay,
+            Some(p) if matches!(p.remote_addr(), iroh::TransportAddr::Ip(addr) if self.is_bt_addr(addr)) => {
+                ConnectionPath::Bluetooth
+            }
+            Some(p) if matches!(p.remote_addr(), iroh::TransportAddr::Ip(addr) if self.is_usb_addr(addr)) => {
+                ConnectionPath::Usb
+            }
+            _ => {
+                if paths.iter().any(
+                    |p| matches!(p.remote_addr(), iroh::TransportAddr::Ip(addr) if self.is_usb_addr(addr)),
+                ) {
+                    ConnectionPath::Usb
+                } else if usb_network && selected.is_some_and(|p| self.on_usb_network(p.remote_addr())) {
+                    ConnectionPath::UsbNetwork
+                } else {
+                    ConnectionPath::Lan
+                }
+            }
+        }
+    }
+
+    /// The address of the path the connection uses now, when that's a direct IP path
+    /// (not a relay, not the USB tunnel). `None` while no path is selected.
+    pub(crate) fn selected_direct_addr(&self) -> Option<std::net::SocketAddr> {
+        self.selected_ip_path().filter(|(_, usb)| !usb).map(|(addr, _)| addr)
+    }
+
+    /// Waits, up to `max`, until iroh has selected a path for the connection. For a
+    /// moment after it opens, and after the path in use is dropped, none is, and a
+    /// check of the path in use ([`crate::unlock::on_local_network`]) would take that
+    /// moment for "not on this network".
+    pub(crate) async fn wait_for_selected_path(&self, max: Duration) {
+        use n0_future::StreamExt;
+        if self.has_usb_tunnel() {
+            return;
+        }
+        let mut snapshots = self.conn.paths_stream();
+        let _ = tokio::time::timeout(max, async {
+            while let Some(paths) = snapshots.next().await {
+                if paths.iter().any(|p| p.is_selected()) {
+                    return;
+                }
+            }
+        })
+        .await;
+    }
+
+    /// The selected direct address and whether it belongs to this peer's USB bridge.
+    pub(crate) fn selected_ip_path(&self) -> Option<(std::net::SocketAddr, bool)> {
+        let paths = self.conn.paths();
+        let selected = paths.iter().find(|p| p.is_selected())?;
+        let addr = direct_ip_addr(selected.remote_addr())?;
+        Some((addr, self.is_usb_addr(&addr)))
+    }
+
+    pub(crate) fn path_events(&self) -> PathEventStream {
+        self.conn.path_events()
+    }
+
+    /// The peer's direct IP addresses currently in use, for reconnecting later.
+    pub fn remote_ip_addrs(&self) -> Vec<std::net::SocketAddr> {
+        self.conn
+            .paths()
+            .iter()
+            .filter_map(|p| match p.remote_addr() {
+                iroh::TransportAddr::Ip(addr) if !self.is_usb_addr(addr) && !addr.ip().is_loopback() => {
+                    Some(*addr)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn sent_icons(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.sent_icons.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn sent_pictures(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
+        self.sent_pictures.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether notifications are held for this peer: by the PC's own word
+    /// (`notify.hold`), or by this phone while it's away from the PC. Each
+    /// is released on its own; only when neither holds does anything go.
+    pub(crate) fn notifications_held(&self) -> bool {
+        self.notifications_held.load(Ordering::Acquire) || self.proximity_held.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn hold_for_proximity(&self, held: bool) {
+        self.proximity_held.store(held, Ordering::Release);
+    }
+
+    pub(crate) fn hold_notifications(&self, held: bool) {
+        self.notifications_held.store(held, Ordering::Release);
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.cancel.is_cancelled() && self.conn.close_reason().is_none()
+    }
+
+    /// Sends a QUIC datagram (protocol v0 §4).
+    pub fn send_datagram(&self, data: bytes::Bytes) -> Result<()> {
+        if self.on_bluetooth() {
+            return Err(Error::Unsupported);
+        }
+        self.traffic.sent(crate::traffic::DATAGRAM, data.len());
+        self.conn.send_datagram(data).map_err(crate::error::net)
+    }
+
+    /// Opens a bidirectional stream on the session connection.
+    pub async fn open_bi(&self) -> Result<(SendStream, RecvStream)> {
+        if self.on_bluetooth() {
+            return Err(Error::Unsupported);
+        }
+        self.traffic.sent(crate::traffic::STREAM, 0);
+        self.conn.open_bi().await.map_err(crate::error::net)
+    }
+
+    /// Queues a one-way message.
+    pub async fn send(&self, env: Envelope) -> Result<()> {
+        if env.re.is_none() && self.on_bluetooth() && !crate::bluetooth::allows(&env.t) {
+            return Err(Error::Unsupported);
+        }
+        self.outbox.send(env).await.map_err(|_| Error::Offline)
+    }
+
+    /// Best-effort non-blocking enqueue for loss-tolerant real-time media frames
+    /// (such as live PCM audio fallback).
+    ///
+    /// Returns `Ok(())` even when a frame is dropped because the outbox is past half
+    /// capacity or full, so real-time media never fills the control stream outbox and
+    /// starves heartbeats or RPCs. Do not use this for messages that must arrive.
+    pub fn try_send_realtime(&self, env: Envelope) -> Result<()> {
+        // The same rule as `send`: a Bluetooth link carries light messages only.
+        if env.re.is_none() && self.on_bluetooth() && !crate::bluetooth::allows(&env.t) {
+            return Err(Error::Unsupported);
+        }
+        if self.outbox.capacity() <= OUTBOX_CAPACITY / 2 {
+            return Ok(());
+        }
+        match self.outbox.try_send(env) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::Offline),
+        }
+    }
+
+    /// Sends a request and waits for the reply with the matching `re`.
+    pub async fn request(&self, env: Envelope, timeout: Duration) -> Result<Envelope> {
+        self.request_tracked(env, timeout).await.0
+    }
+
+    /// Like [`request`](Self::request), and also says whether the request was
+    /// sent. A request that went out may have run on the peer even if no
+    /// reply came back, so only an unsent one is safe to send again.
+    ///
+    /// "Sent" means the writer took it for the stream. One still in the
+    /// outbox when the wait ends (the session ended, or the time ran out) is
+    /// left out by the writer and certainly never reaches the peer.
+    pub async fn request_tracked(&self, env: Envelope, timeout: Duration) -> (Result<Envelope>, bool) {
+        if self.on_bluetooth() && !crate::bluetooth::allows(&env.t) {
+            return (Err(Error::Unsupported), false);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        let taken = Arc::new(AtomicBool::new(false));
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Waiter { reply: tx, taken: taken.clone() });
+        let cancel_unlock = matches!(env.t.as_str(), types::LINUX_UNLOCK_ENROLL | types::LINUX_UNLOCK_SIGN);
+        let mut pending = PendingReply { session: self, id, taken, cancel_unlock, done: false };
+        let result = match tokio::time::timeout(timeout, async {
+            self.send(env.with_id(id)).await?;
+            rx.await.map_err(|_| Error::Offline)
+        })
+        .await
+        {
+            Ok(inner) => inner,
+            Err(_) => Err(Error::Timeout),
+        };
+        let sent = pending.finish();
+        (result, sent)
+    }
+
+    /// The writer is about to write request `id`: marks it as gone out, or
+    /// says to leave it out (`false`) because no one waits for it any more.
+    pub(super) fn take_request(&self, id: u64) -> bool {
+        match self.pending.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            Some(waiter) => {
+                waiter.taken.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Closes the connection with an application code.
+    pub fn close(&self, code: u32, reason: &[u8]) {
+        #[cfg(feature = "test-support")]
+        self.closed_with
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(|| (code, String::from_utf8_lossy(reason).into_owned()));
+        self.conn.close(VarInt::from_u32(code), reason);
+        self.cancel.cancel();
+    }
+
+    /// Tests only (`test-support`): what this side first closed the session with.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn closed_with(&self) -> Option<(u32, String)> {
+        self.closed_with.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn complete(&self, env: Envelope) -> std::result::Result<(), Envelope> {
+        let Some(re) = env.re else { return Err(env) };
+        match self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&re) {
+            Some(waiter) => {
+                let _ = waiter.reply.send(env);
+                Ok(())
+            }
+            None => Err(env),
+        }
+    }
+}
+
+/// Whether `mac` is the Wake-on-LAN address of a PC paired with this device.
+/// 16-bit PCM the player can take: a sane rate, mono or stereo, and whole
+/// frames. A rate or layout out of range would play at the wrong speed, and
+/// a ragged length makes a misaligned write to the audio device.
+fn pcm_frame_ok(sample_rate: u32, channels: u8, len: usize) -> bool {
+    (8_000..=96_000).contains(&sample_rate)
+        && (1..=2).contains(&channels)
+        && len > 0
+        && len.is_multiple_of(2 * usize::from(channels))
+}
+
+/// The wake info a paired PC gave with `mac` among its addresses, if any.
+fn known_wake_info(shared: &Shared, mac: &[u8; 6]) -> Option<nectarlink_protocol::messages::PcWakeInfo> {
+    let mac = nectarlink_protocol::messages::format_mac(mac);
+    shared
+        .store
+        .list_peers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| p.wake_info)
+        .find(|w| w.macs.iter().any(|m| m.eq_ignore_ascii_case(&mac)))
+}
+
+#[cfg(test)]
+mod tests;

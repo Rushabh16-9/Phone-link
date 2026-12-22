@@ -1,0 +1,1009 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      pr_scope:
+        description: "Build only what a pull request from this branch into main would (not on main)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A newer run on the same branch or pull request cancels the older one. Main
+# never cancels a run that's going, but only the newest push waits behind it:
+# the ones in between never run, and the next run builds what they changed
+# (the "changes" job compares with the last commit that passed). A run started
+# by hand has its own group, so a push can't take its place.
+concurrency:
+  group: ci-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  QT_VERSION: "6.12.0"
+  # The crates that build without Qt or the Android NDK.
+  CORE_CRATES: -p nectarlink-protocol -p nectarlink-feed-signature -p nectarlink-core -p nectarlink-actions -p nectarlink-mcp -p nectarlink-ffi -p nectarlink-cli -p nectarlink-adb -p nectarlink-desktop-logic -p xtask
+
+jobs:
+  # What the change touches (ci_surfaces.py), so a pull request builds only
+  # the parts of the project it reaches. A push to main builds everything
+  # unless only docs changed; skipped jobs count as passed. Anything it can't
+  # tell, such as a new branch, a force push or a manual run, builds
+  # everything. A manual run with pr_scope builds what the branch's pull
+  # request into main would: it compares the whole branch with main, so its
+  # checks match the pull request's own.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read  # which commit on main passed last
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      core: ${{ steps.diff.outputs.core }}
+      desktop: ${{ steps.diff.outputs.desktop }}
+      android: ${{ steps.diff.outputs.android }}
+      play: ${{ steps.diff.outputs.play }}
+      linux_pkg: ${{ steps.diff.outputs.linux_pkg }}
+      worker: ${{ steps.diff.outputs.worker }}
+      powertoys: ${{ steps.diff.outputs.powertoys }}
+      macos_release: ${{ steps.diff.outputs.macos_release }}
+      linux_release: ${{ steps.diff.outputs.linux_release }}
+      fast_profile: ${{ steps.diff.outputs.fast_profile }}
+      core_os: ${{ steps.diff.outputs.core_os }}
+      core_stub_os: ${{ steps.diff.outputs.core_stub_os }}
+      linux_arch: ${{ steps.diff.outputs.linux_arch }}
+      linux_stub_arch: ${{ steps.diff.outputs.linux_stub_arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          PR_SCOPE: ${{ inputs.pr_scope }}
+        run: |
+          set -euo pipefail
+          readable() { [ -n "$1" ] && git cat-file -e "$1^{commit}" 2>/dev/null; }
+          surfaces() { python3 .github/scripts/ci_surfaces.py "$@" | tee -a "$GITHUB_OUTPUT"; }
+          if [ "$EVENT" = workflow_dispatch ] && [ "$PR_SCOPE" = true ]; then
+            if [ "$GITHUB_REF" = refs/heads/main ]; then
+              echo "::error::pr_scope is for a branch with a pull request into main, not main itself"
+              exit 1
+            fi
+            BASE=$(git rev-parse --verify origin/main)
+            EVENT=pull_request
+          fi
+          case "$EVENT" in
+            pull_request)
+              if readable "$BASE"; then
+                git -c core.quotepath=off diff --name-only --no-renames "$BASE...HEAD" | surfaces --pull-request
+              else
+                surfaces --all
+              fi ;;
+            push)
+              # Not the push before this one: that may never have run.
+              passed=$(python3 .github/scripts/ci_runs.py passed || true)
+              if readable "$passed" && git merge-base --is-ancestor "$passed" HEAD; then
+                echo "Comparing with $passed, the last commit that passed"
+                git -c core.quotepath=off diff --name-only --no-renames "$passed" HEAD | surfaces --push
+              else
+                surfaces --all
+              fi ;;
+            *) surfaces --all ;;
+          esac
+          if grep -qx 'code=false' "$GITHUB_OUTPUT"; then
+            echo "::notice::Only docs changed: skipping the builds"
+          fi
+
+  # On a pull request, Core (ubuntu-latest) always runs, for the checks that
+  # cover the whole repository (format, log lines, generated files); the
+  # others run when the core changed, macOS and ARM64 only for code for
+  # their platform (ci_surfaces.py).
+  core:
+    name: Core (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.core_os != '[]'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.core_os) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # build.yml's ARM64 CLI reads ubuntu-24.04-arm's.
+          shared-key: core-${{ matrix.os }}
+          # Only pushes to main save: PR caches filled the 10 GB limit and pushed out main's.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Format
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+      - name: Check the workflow shell scripts
+        if: matrix.os == 'ubuntu-latest'
+        run: shellcheck .github/scripts/*.sh
+      - name: Log lines keep personal details out
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+          python3 .github/scripts/check_log_privacy.py
+      - name: The move check works, build.rs lists every QML file, and the QML mirrors
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 scripts/move-check.py --self-test
+          python3 scripts/record-moves.py --self-test
+          python3 scripts/check-qml-files.py
+          python3 scripts/check-qml-mirroring.py --self-test
+          python3 scripts/check-qml-mirroring.py
+      - name: Clippy
+        if: needs.changes.outputs.core == 'true'
+        shell: bash
+        run: cargo clippy --locked $CORE_CRATES --all-targets -- -D warnings
+      - name: Tests
+        if: needs.changes.outputs.core == 'true'
+        shell: bash
+        run: cargo test --locked $CORE_CRATES
+      # The Android app's Kotlin bindings change only when the ffi surface
+      # does, on purpose (core/nectarlink-ffi/kotlin-bindings.sha256).
+      - name: The ffi's Kotlin bindings are the recorded ones
+        if: matrix.os == 'ubuntu-latest' && needs.changes.outputs.core == 'true'
+        run: python3 core/nectarlink-ffi/check-bindings.py
+      - name: Build and package the Linux ARM64 CLI
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          cargo build --locked --release -p nectarlink-cli
+          bash desktop/packaging/linux/build-cli-tarball.sh "$version"
+      - name: Generated files are up to date
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo xtask tokens --check
+          cargo xtask strings --check
+          cargo xtask icons --check
+          cargo xtask capabilities --check
+
+  # A skipped job counts as passed, but a skipped matrix job reports once, as
+  # "Core (${{ matrix.os }})", so a "Core (<os>)" check main requires would
+  # never appear and the pull request couldn't merge. This reports each
+  # required one the change doesn't need, with nothing to build.
+  core-skipped:
+    name: Core (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.core_stub_os != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.core_stub_os) }}
+    steps:
+      - run: echo "This change doesn't touch the core crates; nothing to build or test."
+
+  # The Windows app's lints and tests, and its release build and installer,
+  # run side by side: each takes about as long as the other.
+  desktop-checks:
+    name: Windows app (x64) checks
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only pushes to main save: PR caches filled the 10 GB limit and pushed out main's.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Install Qt
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          arch: win64_msvc2022_64
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Clippy
+        run: cargo clippy --locked -p nectarlink-desktop -p nectarlink-vcam -p nectarlink-credprov -p nectarlink-shellmenu -p nectarlink-thumbprov --all-targets -- -D warnings
+      # Together, so the shared crates and the generated C++ compile once.
+      - name: Build the tests and the app
+        run: cargo build --locked -p nectarlink-desktop -p nectarlink-vcam -p nectarlink-credprov -p nectarlink-shellmenu -p nectarlink-thumbprov --bins --tests
+      - name: Tests
+        run: cargo test --locked -p nectarlink-desktop -p nectarlink-vcam -p nectarlink-credprov -p nectarlink-shellmenu -p nectarlink-thumbprov
+      # The release jobs check their builds have none of it; this shows the check finds it.
+      - name: The debug build has the dev-only QML loading
+        run: python3 scripts/check-no-dev-qml.py --expect-present target/debug/nectarlink-desktop.exe
+      # Pilot: qmllint over the app's QML, against the app.nectarlink module the
+      # debug build above exported to target/cxxqt/qml_modules (qmldir, the Rust
+      # types' plugin.qmltypes and the QML). It only reports, in the job
+      # summary, until its findings are known to be reproducible.
+      - name: qmllint (pilot, reports only)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $modules = Join-Path $PWD 'target\cxxqt\qml_modules'
+          $module = Join-Path $modules 'app\nectarlink'
+          if (-not (Test-Path (Join-Path $module 'plugin.qmltypes'))) {
+            "### qmllint (pilot)`n`nNo app.nectarlink module under target/cxxqt/qml_modules: nothing linted." >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          Push-Location $module
+          $files = Get-ChildItem -Recurse -Filter *.qml | Resolve-Path -Relative
+          $out = & (Join-Path $env:QT_ROOT_DIR 'bin\qmllint.exe') -I $modules $files 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          Pop-Location
+          $warnings = @($out | Where-Object { $_ -match '^(Warning|Error|Info): ' })
+          $categories = $warnings | ForEach-Object { if ($_ -match '\[([\w.-]+)\]\s*$') { $Matches[1] } else { '(none)' } } |
+            Group-Object | Sort-Object Count -Descending
+          $summary = @("### qmllint (pilot)", "", "$($files.Count) files, $($warnings.Count) findings, exit code $code.", "")
+          if ($categories) {
+            $summary += '| Category | Findings |', '| :-- | --: |'
+            $summary += $categories | ForEach-Object { "| $($_.Name) | $($_.Count) |" }
+          }
+          $summary += '', '<details><summary>Output (first 400 lines)</summary>', '', '```'
+          $summary += @($out | Select-Object -First 400)
+          $summary += '```', '', '</details>'
+          $summary -join "`n" >> $env:GITHUB_STEP_SUMMARY
+          $out | Select-Object -First 400
+          # Findings make qmllint exit non-zero; the pilot never fails the step.
+          exit 0
+
+  # They only need Qt, so a mistake in the QML shows within minutes instead of
+  # after the app's build. main requires this check, so it always reports: a
+  # change without desktop code gets its pass from a small machine (as
+  # core-skipped does, but under one job, so the name never appears twice).
+  qml-tests:
+    name: QML tests
+    needs: changes
+    runs-on: ${{ needs.changes.outputs.desktop == 'true' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    env:
+      RUN: ${{ needs.changes.outputs.desktop }}
+    steps:
+      - if: env.RUN != 'true'
+        run: echo "This change doesn't touch the desktop app; no QML to test."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.RUN == 'true'
+      - name: Install Qt
+        if: env.RUN == 'true'
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          arch: win64_msvc2022_64
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: QML tests
+        if: env.RUN == 'true'
+        shell: pwsh
+        run: ./scripts/qml-tests.ps1
+
+  desktop:
+    name: Windows app (x64)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # One cache per release build: Canary and Nightly (build.yml) read it too.
+          shared-key: app-release-windows-x64
+          # Only pushes to main save: PR caches filled the 10 GB limit and pushed out main's.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Install Qt
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          arch: win64_msvc2022_64
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # With the debug info published builds have (build.yml), so both can use
+      # the same compiled dependencies. A pull request's build isn't shipped:
+      # the app's own crate, which one core spends most of this job on, is
+      # split over all of them. Only that crate, so main's cache still fits.
+      - name: Release build
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: limited
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: cargo build --locked --release ${{ needs.changes.outputs.fast_profile == 'true' && '--config profile.release.package.nectarlink-desktop.codegen-units=16' || '' }} -p nectarlink-desktop -p nectarlink-mcp -p nectarlink-vcam -p nectarlink-credprov -p nectarlink-shellmenu -p nectarlink-thumbprov
+      - name: The release build has no dev-only QML loading
+        run: python3 scripts/check-no-dev-qml.py target/release/nectarlink-desktop.exe
+      - name: Install NSIS
+        shell: pwsh
+        run: ./scripts/install-nsis.ps1
+      - name: Installer
+        shell: pwsh
+        run: ./scripts/package.ps1 -SkipBuild
+      - name: Check the packaged QML modules have what they import, and the notices Qt's code
+        shell: pwsh
+        run: |
+          python scripts/check-qml-modules.py --qml target/package/Nectarlink/qml --os windows --app-qml desktop/app/qml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path target/package/Nectarlink/THIRD-PARTY-NOTICES.txt -Pattern '^Third-party code inside Qt$' -Quiet)) { exit 1 }
+      - name: Open the main window, with no QML warnings
+        shell: pwsh
+        run: ./scripts/ui-check.ps1
+      - name: Install, run and uninstall it
+        shell: pwsh
+        run: ./scripts/smoke-installer.ps1
+      - name: Check upgrades from v0.1.6 and custom installation folders
+        timeout-minutes: 12
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/smoke-upgrade.ps1 -From v0.1.6 -FolderMatrix
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nectarlink-windows-x64
+          path: target/package/*-setup.exe
+          retention-days: 14
+
+  desktop-arm64:
+    name: Windows app (ARM64 cross build)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the pinned Rust toolchain and the ARM64 target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # One cache per release build: Canary and Nightly (build.yml) read it too.
+          shared-key: app-release-windows-arm64
+          # Only pushes to main save: PR caches filled the 10 GB limit and pushed out main's.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Install Qt (ARM64, with the x64 host tools)
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          arch: win64_msvc2022_arm64_cross_compiled
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Install NSIS
+        shell: pwsh
+        run: ./scripts/install-nsis.ps1
+      # Debug info and quicker pull requests as in the x64 job.
+      - name: Build and Package
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: limited
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: ./scripts/package.ps1 -Arch arm64 ${{ needs.changes.outputs.fast_profile == 'true' && '-Quick' || '' }}
+      - name: The release build has no dev-only QML loading
+        run: python3 scripts/check-no-dev-qml.py target/package/Nectarlink/nectarlink-desktop.exe
+      - name: Check the packaged QML modules have what they import, and the notices Qt's code
+        shell: pwsh
+        run: |
+          python scripts/check-qml-modules.py --qml target/package/Nectarlink/qml --os windows --app-qml desktop/app/qml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path target/package/Nectarlink/THIRD-PARTY-NOTICES.txt -Pattern '^Third-party code inside Qt$' -Quiet)) { exit 1 }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nectarlink-windows-arm64
+          path: target/package/*-setup.exe
+          retention-days: 14
+
+  desktop-macos:
+    name: macOS app
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only pushes to main save: PR caches filled the 10 GB limit and pushed out main's.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Install Qt
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: mac
+          arch: clang_64
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Clippy
+        run: cargo clippy --locked -p nectarlink-desktop --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked -p nectarlink-desktop
+
+  desktop-macos-release:
+    name: macOS app (release build)
+    needs: changes
+    # Not required, and the slowest job: on a pull request, only for Mac code
+    # or packaging. main always builds it.
+    if: needs.changes.outputs.macos_release == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # One cache per release build: Canary and Nightly (build.yml) read it too.
+          shared-key: app-release-macos-arm64
+          # Only pushes to main save: PR caches filled the 10 GB limit and pushed out main's.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Install Qt
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: mac
+          arch: clang_64
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # Built as the Apple silicon half of the published app is (build.yml), so
+      # both can use the same compiled dependencies.
+      - name: Release build
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.4"
+        run: cargo build --locked --release --target aarch64-apple-darwin ${{ needs.changes.outputs.fast_profile == 'true' && '--config profile.release.package.nectarlink-desktop.codegen-units=16' || '' }} -p nectarlink-desktop -p nectarlink-mcp
+      - name: The release build has no dev-only QML loading
+        run: python3 scripts/check-no-dev-qml.py target/aarch64-apple-darwin/release/nectarlink-desktop
+      # The same packaging Nightlies and releases use, for this runner's
+      # architecture only (they join Apple silicon and Intel into one
+      # universal app), so a broken DMG shows up here first.
+      - name: Package the DMG
+        run: ARCH=arm64 bash desktop/packaging/macos/build-dmg.sh
+      - name: Check the DMG starts and carries its translations and camera extension
+        run: |
+          MNT=$(mktemp -d)
+          hdiutil attach dist/*.dmg -mountpoint "$MNT" -nobrowse -quiet
+          "$MNT/NectarLink.app/Contents/MacOS/nectarlink-desktop" --version
+          ls "$MNT/NectarLink.app/Contents/Resources/"nectarlink_*.qm
+          test -s "$MNT/NectarLink.app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+          grep -q '^Third-party code inside Qt$' "$MNT/NectarLink.app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+          test -s "$MNT/NectarLink.app/Contents/Resources/LICENSE"
+          ls -l dist/*.dmg
+          du -sk "$MNT/NectarLink.app"
+          codesign --verify --deep --strict "$MNT/NectarLink.app"
+          test -x "$MNT/NectarLink.app/Contents/MacOS/nectarlink-agent"
+          # The phone-as-webcam camera extension, for this runner's chip like the app.
+          EXT="$MNT/NectarLink.app/Contents/Library/SystemExtensions/app.nectarlink.desktop.camera-extension.systemextension"
+          test -d "$EXT"
+          codesign --verify --strict "$EXT"
+          [ "$(lipo -archs "$EXT/Contents/MacOS/app.nectarlink.desktop.camera-extension")" = "arm64" ]
+          hdiutil detach "$MNT" -quiet
+          rmdir "$MNT"
+
+  # x64 for any desktop change; arm64, not required, on a pull request only
+  # for Linux code (ci_surfaces.py). The matrix comes from the "changes" job,
+  # so each arch's settings follow from matrix.arch.
+  desktop-linux:
+    name: Linux app (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.linux_arch != '[]'
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.changes.outputs.linux_arch) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only pushes to main save: PR caches filled the 10 GB limit and pushed out main's.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Where the system packages are cached
+        id: apt
+        run: |
+          echo "prefix=apt-$ImageOS-$RUNNER_ARCH-" >> "$GITHUB_OUTPUT"
+          echo "key=apt-$ImageOS-$RUNNER_ARCH-$ImageVersion-v2" >> "$GITHUB_OUTPUT"
+      # Their mirror is sometimes slow (5 minutes for 74 MB), so the packages
+      # come from this cache, refreshed with each new runner image.
+      - name: Restore the system packages
+        id: apt-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: ${{ steps.apt.outputs.prefix }}
+      - name: Install system dependencies
+        run: |
+          mkdir -p ~/apt-archives/partial
+          # The runner image's Microsoft repository sometimes answers 403; nothing here needs it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get -o Acquire::Retries=3 update
+          # The same packages in both Linux app jobs, which share this cache.
+          # The second group is what install-qt-action installs for Qt.
+          sudo apt-get install -y --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-archives" \
+            pkg-config libgl1-mesa-dev libxkbcommon-dev libvulkan-dev libx11-dev \
+            ffmpeg libavcodec-dev libavutil-dev libopenh264-dev qt6-l10n-tools libpam0g-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            build-essential libgstreamer-gl1.0-0 libpulse-dev libxcb-glx0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-render0 libxcb-shape0 libxcb-shm0 \
+            libxcb-sync1 libxcb-util1 libxcb-xfixes0 libxcb-xinerama0 libxcb1 libxkbcommon-x11-0 \
+            libxcb-xkb-dev libxcb-cursor0
+          # cxx-qt links with mold, lld or gold, whichever it finds; on arm64
+          # gold hits an internal error with the Cortex-A53 erratum fix, so
+          # give it lld there.
+          if [ "$(uname -m)" = aarch64 ]; then sudo apt-get install -y --no-install-recommends lld; fi
+          pkg-config --exists gstreamer-app-1.0 gstreamer-video-1.0
+          # Drop what the mirror no longer has, so the cache doesn't grow.
+          sudo apt-get autoclean -o Dir::Cache::Archives="$HOME/apt-archives"
+          sudo chown -R "$USER" ~/apt-archives
+      - name: Save the system packages
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
+      - name: Install Qt
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: ${{ matrix.arch == 'arm64' && 'linux_arm64' || 'linux' }}
+          arch: ${{ matrix.arch == 'arm64' && 'linux_gcc_arm64' || 'linux_gcc_64' }}
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Clippy
+        run: cargo clippy --locked -p nectarlink-desktop -p nectarlink-vcam -p nectarlink-credprov -p nectarlink-shellmenu -p nectarlink-thumbprov -p nectarlink-pam-unlock --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked -p nectarlink-desktop -p nectarlink-vcam -p nectarlink-credprov -p nectarlink-shellmenu -p nectarlink-thumbprov -p nectarlink-pam-unlock
+      - name: PAM authentication smoke test
+        run: |
+          cargo build --locked -p nectarlink-pam-unlock
+          smoke_dir=$(mktemp -d)
+          trap 'rm -r -- "$smoke_dir"' EXIT
+          chmod 0755 "$smoke_dir"
+          cp desktop/pam-unlock/tests/pam_session.py target/debug/libpam_nectarlink_phone_unlock.so "$smoke_dir/"
+          sudo python3 "$smoke_dir/pam_session.py" "$smoke_dir/libpam_nectarlink_phone_unlock.so"
+      - name: Video adapter fallback
+        run: bash desktop/app/tests/linux_video_dispatch_test.sh
+      - name: Frame log numbers
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I desktop/app/cpp desktop/app/tests/frame_stats_test.cpp \
+            -o "$RUNNER_TEMP/frame_stats_test"
+          "$RUNNER_TEMP/frame_stats_test"
+      - name: Island window cut
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I desktop/app/cpp desktop/app/tests/pill_region_test.cpp \
+            -o "$RUNNER_TEMP/pill_region_test"
+          "$RUNNER_TEMP/pill_region_test"
+      # A check of which code builds, not of the architecture: x64 is enough.
+      - name: Check without the optional Linux video backends
+        if: matrix.arch == 'x64'
+        env:
+          LIBAVCODEC_NO_PKG_CONFIG: "1"
+          # Checks the Rust only: the tests above built the C++.
+          NECTARLINK_LINT_ONLY: "1"
+        run: env 'GSTREAMER_APP_1.0_NO_PKG_CONFIG=1' cargo check --locked -p nectarlink-desktop --tests
+
+  # Reports "Linux app (x64)", which main requires, when the change doesn't
+  # need it (see core-skipped).
+  linux-skipped:
+    name: Linux app (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.linux_stub_arch != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(needs.changes.outputs.linux_stub_arch) }}
+    steps:
+      - run: echo "This change doesn't touch the desktop app; nothing to build or test."
+
+  desktop-linux-release:
+    name: Linux app (${{ matrix.arch }}, release build)
+    needs: changes
+    # Not required: on a pull request, only for Linux code. main always builds it,
+    # for both architectures the releases ship (#356).
+    if: needs.changes.outputs.linux_release == 'true'
+    # The systems build.yml makes the packages on, which reads this job's cache.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # One cache per release build: Canary and Nightly (build.yml) read it too.
+          shared-key: app-release-linux-${{ matrix.arch }}
+          # Only pushes to main save: PR caches filled the 10 GB limit and pushed out main's.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Where the system packages are cached
+        id: apt
+        run: |
+          echo "prefix=apt-$ImageOS-$RUNNER_ARCH-" >> "$GITHUB_OUTPUT"
+          echo "key=apt-$ImageOS-$RUNNER_ARCH-$ImageVersion-v2" >> "$GITHUB_OUTPUT"
+      # Their mirror is sometimes slow (5 minutes for 74 MB), so the packages
+      # come from this cache, refreshed with each new runner image.
+      - name: Restore the system packages
+        id: apt-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: ${{ steps.apt.outputs.prefix }}
+      - name: Install system dependencies
+        run: |
+          mkdir -p ~/apt-archives/partial
+          # The runner image's Microsoft repository sometimes answers 403; nothing here needs it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get -o Acquire::Retries=3 update
+          # The same packages in both Linux app jobs, which share this cache.
+          # The second group is what install-qt-action installs for Qt.
+          sudo apt-get install -y --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-archives" \
+            pkg-config libgl1-mesa-dev libxkbcommon-dev libvulkan-dev libx11-dev \
+            ffmpeg libavcodec-dev libavutil-dev libopenh264-dev qt6-l10n-tools libpam0g-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            build-essential libgstreamer-gl1.0-0 libpulse-dev libxcb-glx0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-render0 libxcb-shape0 libxcb-shm0 \
+            libxcb-sync1 libxcb-util1 libxcb-xfixes0 libxcb-xinerama0 libxcb1 libxkbcommon-x11-0 \
+            libxcb-xkb-dev libxcb-cursor0
+          # cxx-qt links with mold, lld or gold, whichever it finds; on arm64
+          # gold hits an internal error with the Cortex-A53 erratum fix, so
+          # give it lld there.
+          if [ "$(uname -m)" = aarch64 ]; then sudo apt-get install -y --no-install-recommends lld; fi
+          pkg-config --exists gstreamer-app-1.0 gstreamer-video-1.0
+          # Drop what the mirror no longer has, so the cache doesn't grow.
+          sudo apt-get autoclean -o Dir::Cache::Archives="$HOME/apt-archives"
+          sudo chown -R "$USER" ~/apt-archives
+      - name: Save the system packages
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
+      - name: Install Qt
+        uses: ./.github/actions/install-qt
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: ${{ matrix.arch == 'arm64' && 'linux_arm64' || 'linux' }}
+          arch: ${{ matrix.arch == 'arm64' && 'linux_gcc_arm64' || 'linux_gcc_64' }}
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Release build
+        run: cargo build --locked --release ${{ needs.changes.outputs.fast_profile == 'true' && '--config profile.release.package.nectarlink-desktop.codegen-units=16' || '' }} -p nectarlink-desktop -p nectarlink-mcp -p nectarlink-cli
+      - name: The release build has no dev-only QML loading
+        run: python3 scripts/check-no-dev-qml.py target/release/nectarlink-desktop
+      # The packages bundle only the Qt the app loads (qt-bundle.sh, which
+      # also checks the QML modules): each library and plugin they ship must
+      # find what it links in a clean system. Releases check the same (build.yml).
+      - name: Package the .deb and tarball
+        run: |
+          ./desktop/packaging/linux/build-deb.sh
+          ./desktop/packaging/linux/build-tarball.sh
+          ls -l dist
+          # Docker's Ubuntu leaves /usr/share/doc out, so the notices are checked here.
+          dpkg-deb -c dist/*.deb | grep -F ./usr/share/doc/nectarlink/THIRD-PARTY-NOTICES.txt
+          tar -tzf dist/*.tar.gz | grep -E '^Nectarlink-[^/]+/THIRD-PARTY-NOTICES.txt$'
+          # Typing through IBus and Fcitx 5 (qt-bundle.sh).
+          dpkg-deb -c dist/*.deb | grep -F ./usr/lib/nectarlink/plugins/platforminputcontexts/libibusplatforminputcontextplugin.so
+          # The CLI and the units of the headless node (#731).
+          dpkg-deb -c dist/*.deb | grep -F ./usr/bin/nectarlink
+          dpkg-deb -c dist/*.deb | grep -F ./usr/lib/systemd/user/nectarlink-node.service
+          dpkg-deb -c dist/*.deb | grep -F ./usr/lib/systemd/system/nectarlink-node.service
+      - name: Check every library and plugin in them finds what it links
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/desktop/packaging/linux:/scripts:ro" ubuntu:24.04 bash -euc '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null
+            nectarlink-desktop --version
+            nectarlink --version
+            nectarlink daemon --check >/dev/null
+            du -sk /usr/lib/nectarlink /usr/share/nectarlink
+            bash /scripts/check-libraries.sh /usr/lib/nectarlink
+            mkdir /tarball && tar -xzf /dist/*.tar.gz -C /tarball
+            bash /scripts/check-libraries.sh /tarball/Nectarlink-*
+            test -s /tarball/Nectarlink-*/THIRD-PARTY-NOTICES.txt
+            grep -q "^Third-party code inside Qt$" /tarball/Nectarlink-*/THIRD-PARTY-NOTICES.txt'
+
+  linux-install:
+    name: Linux packages and install.sh
+    needs: changes
+    if: needs.changes.outputs.linux_pkg == 'true'
+    runs-on: ubuntu-latest
+    # Installing and removing each package in a clean container takes 2 to 8
+    # minutes depending on the mirrors; 10 cut good runs off.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the packaging tools
+        run: |
+          # The runner image's Microsoft repository sometimes answers 403; nothing here needs it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends rpm shellcheck qt6-l10n-tools python3
+      - name: Check the scripts
+        run: |
+          for script in desktop/packaging/linux/*.sh; do
+            # Existing unused DESKTOP_DIR and AppImage's inline QMAKE exports.
+            case "${script##*/}" in
+              build-appimage.sh) shellcheck -e SC2034,SC2155 "$script" ;;
+              build-deb.sh|build-tarball.sh) shellcheck -e SC2034 "$script" ;;
+              install.sh) shellcheck -s sh "$script" ;;
+              *) shellcheck "$script" ;;
+            esac
+          done
+      - name: Install and remove each package with install.sh
+        run: desktop/packaging/linux/test-install.sh
+
+  # The phone app's Rust core for each processor type, and its Kotlin bindings
+  # (the same for all of them). Both Android jobs take them from here
+  # (-Pnectarlink.prebuiltCore, android/app/build.gradle.kts) instead of each
+  # building all of it. The commands are the ones Gradle's own tasks run.
+  android-core:
+    name: Android core (${{ matrix.abi }})
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+          - abi: x86_64
+            target: x86_64-linux-android
+    env:
+      ABI: ${{ matrix.abi }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the pinned Rust toolchain and the Android target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: android-core-${{ matrix.abi }}
+          # Only pushes to main save: PR caches filled the 10 GB limit and pushed out main's.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Install cargo-ndk
+        uses: ./.github/actions/install-cargo-ndk
+      # A pull request's Android build isn't shipped: without LTO and with
+      # parallel code generation its Rust builds in 4.5 minutes instead of 6,
+      # even though every crate rebuilds for the changed profile. main and
+      # the release workflow keep the real profile. Set after rust-cache,
+      # which keys on CARGO_* variables, so the cache main saved still restores.
+      - name: Quicker Android builds for pull requests
+        if: needs.changes.outputs.fast_profile == 'true'
+        run: |
+          echo "CARGO_PROFILE_ANDROID_LTO=off" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_ANDROID_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          cmdline-tools-version: "16111833"
+          packages: "ndk;30.0.16248370"
+      - name: Build the core
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
+          cargo ndk --platform 26 -o "$PWD/prebuilt-core/jniLibs" -t "$ABI" build --profile android --locked -p nectarlink-ffi
+          # cargo-ndk also copies dependencies that declare a cdylib; nothing loads them.
+          find prebuilt-core -type f ! -name libnectarlink_ffi.so ! -name 'libc++_shared.so' -delete
+          test -s "prebuilt-core/jniLibs/$ABI/libnectarlink_ffi.so"
+      - name: Generate the Kotlin bindings
+        if: matrix.abi == 'arm64-v8a'
+        run: |
+          cargo run --quiet --locked -p nectarlink-ffi --features bindgen --bin uniffi-bindgen -- \
+            generate --library "prebuilt-core/jniLibs/$ABI/libnectarlink_ffi.so" \
+            --language kotlin --no-format --out-dir prebuilt-core/kotlin
+          find prebuilt-core/kotlin -name '*.kt' | grep .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-core-${{ matrix.abi }}
+          path: prebuilt-core/
+          if-no-files-found: error
+          retention-days: 1
+
+  android:
+    name: Android app
+    needs: [changes, android-core]
+    # Also when the core didn't build, to fail: main requires this check, and a
+    # skipped job would count as passed.
+    if: ${{ !cancelled() && needs.changes.outputs.android == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: The core built
+        if: needs.android-core.result != 'success'
+        run: |
+          echo "::error::the Rust core didn't build; see the Android core jobs"
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Get the core
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: android-core-*
+          path: prebuilt-core
+          merge-multiple: true
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          # Command-line tools 23.0: older versions don't list platform 37.1.
+          cmdline-tools-version: "16111833"
+          packages: "platforms;android-37.1 ndk;30.0.16248370"
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      # The GitHub build, as published (the Play build is android-stores). The
+      # tests that need a phone or emulator are only compiled here; they're run
+      # before a release (docs/technical/releasing.md).
+      - name: Unit tests and debug build
+        working-directory: android
+        run: >-
+          ./gradlew --no-daemon testGithubDebugUnitTest compileGithubDebugAndroidTestKotlin lintGithubDebug
+          assembleGithubDebug -Pnectarlink.prebuiltCore=prebuilt-core
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nectarlink-android-debug
+          path: android/app/build/outputs/apk/github/debug/*.apk
+          retention-days: 14
+
+  # The Google Play build (docs/technical/app-stores.md): its unit tests, the
+  # unsigned bundle, and the checks that it has nothing Play doesn't allow and
+  # that every 64-bit native library is aligned for 16 KB pages
+  # (android/scripts/check-store-build.py). On main, and on a pull request that
+  # touches the Play build (ci_surfaces.py), also its lint and the spare bundle
+  # without Assist on demand and Pause for banking apps, ready in case Play's
+  # review objects to them. A release needs main's run of this job
+  # (check_release_ci.py). Pull requests and manual runs keep the files, with a
+  # copy signed with a throwaway debug key to install for a look. The F-Droid
+  # build is paused for now, so CI doesn't build it.
+  android-stores:
+    name: Android store builds
+    needs: [changes, android-core]
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    env:
+      # Tests, lint and R8 share one Gradle run, which needs more than the 4 GB
+      # a developer's machine gives it.
+      GRADLE: >-
+        ./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx6g
+        -Pnectarlink.abis=arm64-v8a,armeabi-v7a,x86_64 -Pnectarlink.prebuiltCore=prebuilt-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Get the core
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: android-core-*
+          path: prebuilt-core
+          merge-multiple: true
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          cmdline-tools-version: "16111833"
+          packages: "platforms;android-37.1 ndk;30.0.16248370 build-tools;37.0.0"
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - name: Tools for the checks
+        run: |
+          {
+            echo "READELF=$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+            echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/37.0.0"
+          } >> "$GITHUB_ENV"
+      - name: Unit tests and the Google Play bundle
+        working-directory: android
+        env:
+          LINT: ${{ needs.changes.outputs.play == 'true' && 'lintPlayDebug' || '' }}
+        run: $GRADLE testPlayDebugUnitTest $LINT bundlePlayRelease assemblePlayRelease
+      - name: Sign copies with a throwaway debug key, to install for a look
+        run: |
+          ks="$HOME/.android/debug.keystore"
+          if [ ! -f "$ks" ]; then
+            mkdir -p "$(dirname "$ks")"
+            keytool -genkeypair -keystore "$ks" -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          mkdir -p out/play
+          cp android/app/build/outputs/bundle/playRelease/app-play-release.aab out/play/Nectarlink-play.aab
+          "$BUILD_TOOLS/apksigner" sign --ks "$ks" --ks-pass pass:android \
+            --out out/play/Nectarlink-play-debugsigned.apk android/app/build/outputs/apk/play/release/app-play-release-unsigned.apk
+      - name: Check the Google Play build
+        run: |
+          python3 android/scripts/check-store-build.py play out/play/Nectarlink-play.aab out/play/Nectarlink-play-debugsigned.apk \
+            --readelf "$READELF" --aapt2 "$BUILD_TOOLS/aapt2"
+      # Built in the same place, after the real one is set aside.
+      - name: Google Play bundle without banking pause
+        if: needs.changes.outputs.play == 'true'
+        working-directory: android
+        run: $GRADLE bundlePlayRelease -Pnectarlink.play.bankingPause=false
+      - name: Check the Google Play bundle without banking pause
+        if: needs.changes.outputs.play == 'true'
+        run: |
+          mkdir -p out/play-without-banking-pause
+          cp android/app/build/outputs/bundle/playRelease/app-play-release.aab out/play-without-banking-pause/Nectarlink-play-without-banking-pause.aab
+          python3 android/scripts/check-store-build.py play out/play-without-banking-pause/Nectarlink-play-without-banking-pause.aab \
+            --readelf "$READELF" --without-banking-pause
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'push'
+        with:
+          name: nectarlink-android-play
+          path: |
+            out/play/
+            out/play-without-banking-pause/
+          retention-days: 14
+
+  report-worker:
+    name: Report service
+    needs: changes
+    if: needs.changes.outputs.worker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/report-worker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: tools/report-worker/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Types
+        run: npx tsc --noEmit
+      - name: Tests (in the Workers runtime)
+        run: npx vitest run
+
+  # The launcher example in the guide is its own crate with its own lock file,
+  # outside the workspace, so the jobs above don't see it. Checked, not released.
+  powertoys:
+    name: PowerToys example
+    needs: changes
+    if: needs.changes.outputs.powertoys == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: docs/guide/examples/powertoys
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+
+  policy:
+    name: Licenses and dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: License headers
+        shell: pwsh
+        run: ./scripts/check-headers.ps1
+      - name: Dependency policy (licenses, advisories, sources)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
