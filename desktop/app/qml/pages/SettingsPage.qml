@@ -492,7 +492,11 @@ Item {
         case "call_ended": return qsTr("When call ends")
         case "battery_low": return qsTr("When phone battery is low")
         case "battery_charged": return qsTr("When phone is charged")
-        default: return (t || "").replace(/_/g, " ")
+        case "pc_notification": return qsTr("When a PC notification arrives")
+        default:
+            if (t && t.indexOf("pc_notification:") === 0)
+                return qsTr("When PC notification matches \"%1\"").arg(t.slice("pc_notification:".length))
+            return (t || "").replace(/_/g, " ")
         }
     }
 
@@ -508,6 +512,8 @@ Item {
         case "unmute_pc": return qsTr("Unmute PC audio")
         case "run_command": return qsTr("Run command")
         case "deck_tile": return qsTr("Run Deck tile")
+        case "ring_phone": return qsTr("Ring phone")
+        case "notify_phone_priority": return qsTr("Send priority phone alert")
         case "notify":
         case "show_toast": return qsTr("Show notification")
         default: return (a || "").replace(/_/g, " ")

@@ -244,6 +244,7 @@ pub fn compute_capabilities(node: Option<&Node>) -> Vec<String> {
         cap::MIRROR_VOLUME.into(),
         cap::MIC_LISTEN.into(),
         cap::RECORDER.into(),
+        cap::NOTIFY_REPLY.into(),
     ];
     // Screens off, the rest left running: only where that doesn't also sleep the PC.
     if crate::platform::shell::can_screen_off() {
@@ -263,6 +264,9 @@ pub fn compute_capabilities(node: Option<&Node>) -> Vec<String> {
     }
     #[cfg(any(windows, target_os = "linux"))]
     {
+        if crate::settings::forward_pc_notifications_to_phone() {
+            caps.push(cap::NOTIFY_REPLY.into());
+        }
         caps.push(cap::PC_WAKE.into());
         caps.push(cap::MEDIA_CONTROL.into());
         caps.push(cap::STORAGE_MOUNT.into());
@@ -596,6 +600,8 @@ async fn run(data_dir: PathBuf, platform: Arc<dyn Platform>) {
     });
     // Phones judge nearness for this PC's "moves away" rules (#862).
     crate::automations::sync_watch();
+    #[cfg(any(windows, target_os = "linux"))]
+    crate::pc_notifications::start_listener();
     // Existing phone enrollment can only be read after the node is published.
     #[cfg(windows)]
     crate::platform::unlock::serve();

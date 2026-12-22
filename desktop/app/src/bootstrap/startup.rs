@@ -16,6 +16,16 @@ impl Platform for DesktopPlatform {
         }
     }
 
+    /// A phone tapped an action button on one of this PC's forwarded notifications.
+    fn run_notification_action(
+        &self,
+        key: &str,
+        action: &str,
+        reply: Option<&str>,
+    ) -> Result<(), nectarlink_core::NotificationError> {
+        pc_notifications::run_action(key, action, reply)
+    }
+
     fn diag_facts(&self) -> Option<(nectarlink_core::diag::report::DeviceFacts, Vec<(String, String)>)> {
         Some(bridge::report::own_facts())
     }
