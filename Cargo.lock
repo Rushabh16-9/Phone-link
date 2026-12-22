@@ -2703,6 +2703,7 @@ dependencies = [
  "percent-encoding",
  "pkg-config",
  "rand",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha1_smol",

@@ -444,6 +444,14 @@ SettingsSection {
                             text: qsTranslate("SettingsPage", "Pause media on ring")
                             onClicked: Preferences.addAutomationRule("call_ringing", "pause_pc_media", "")
                         }
+                        Button {
+                            variant: "tonal"
+                            size: "sm"
+                            iconPath: Icons.plus
+                            visible: !page.onMac
+                            text: qsTranslate("SettingsPage", "Ring phone on alert")
+                            onClicked: Preferences.addAutomationRule("pc_notification:urgent", "ring_phone", "")
+                        }
                     }
                 }
                 Repeater {

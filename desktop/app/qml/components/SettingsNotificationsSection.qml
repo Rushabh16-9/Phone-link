@@ -254,9 +254,9 @@ SettingsSection {
                     iconPath: StrokeIcons.bell
                     title: qsTranslate("SettingsPage", "Forward PC notifications")
                     // Other apps' notifications are only read on Linux (#604).
-                    description: Qt.platform.os === "linux"
-                        ? qsTranslate("SettingsPage", "Send PC alerts to phone while away.")
-                        : qsTranslate("SettingsPage", "Send your automations' alerts to the phone. Other apps' alerts are Linux only for now.")
+                    description: Qt.platform.os === "linux" || Qt.platform.os === "windows"
+                        ? qsTranslate("SettingsPage", "Send desktop notifications and quick actions to your connected phones.")
+                        : qsTranslate("SettingsPage", "Send your automations' alerts to the phone. Other apps' alerts are Windows and Linux only for now.")
                     Toggle {
                         label: qsTranslate("SettingsPage", "Forward PC notifications")
                         checked: Preferences.forwardPcNotificationsToPhone

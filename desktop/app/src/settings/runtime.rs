@@ -253,10 +253,11 @@ pub fn forward_pc_notifications_to_phone() -> bool {
 
 pub fn set_forward_pc_notifications_to_phone(on: bool) {
     change_runtime(|s| s.forward_pc_notifications_to_phone = on);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     if on {
         crate::pc_notifications::start_listener();
     }
+    crate::core_host::refresh_capabilities();
 }
 
 /// Whether the PC's clipboard goes to the phone when control moves to it (`input_share`).

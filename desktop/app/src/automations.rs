@@ -28,6 +28,8 @@ pub const TRIGGER_CALL_RINGING: &str = "call_ringing";
 pub const TRIGGER_CALL_ENDED: &str = "call_ended";
 pub const TRIGGER_BATTERY_LOW: &str = "battery_low";
 pub const TRIGGER_CHARGING_STARTED: &str = "charging_started";
+/// A desktop notification arrived on this PC (`"pc_notification"` or `"pc_notification:<filter>"`).
+pub const TRIGGER_PC_NOTIFICATION: &str = "pc_notification";
 
 /// Supported automation action kind identifiers.
 pub const ACTION_MUTE_PC: &str = "mute_pc";
@@ -36,6 +38,8 @@ pub const ACTION_PAUSE_PC_MEDIA: &str = "pause_pc_media";
 pub const ACTION_LOCK_PC: &str = "lock_pc";
 pub const ACTION_RUN_COMMAND: &str = "run_command";
 pub const ACTION_DECK_TILE: &str = "deck_tile";
+pub const ACTION_RING_PHONE: &str = "ring_phone";
+pub const ACTION_NOTIFY_PHONE_PRIORITY: &str = "notify_phone_priority";
 
 /// User-configured "When X, Do Y" automation rule persisted in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +145,8 @@ fn execute_rule(rule: &AutomationRule) {
         ACTION_LOCK_PC => platform::shell::lock(),
         ACTION_RUN_COMMAND => platform::shell::run_command(&rule.action_arg),
         ACTION_DECK_TILE => deck::execute_tile(&rule.action_arg),
+        ACTION_RING_PHONE => ring_connected_phones(),
+        ACTION_NOTIFY_PHONE_PRIORITY => notify_phones_priority(&rule.name, &rule.action_arg),
         other => Err(format!("unknown automation action_kind: {other}")),
     };
     if let Err(e) = res {
@@ -187,6 +193,8 @@ fn action_label(action: &str) -> String {
         ACTION_UNMUTE_PC => "Unmute PC audio",
         ACTION_RUN_COMMAND => "Run command",
         ACTION_DECK_TILE => "Run Deck tile",
+        ACTION_RING_PHONE => "Ring phone",
+        ACTION_NOTIFY_PHONE_PRIORITY => "Alert phone",
         other => return other.replace('_', " "),
     };
     crate::i18n::translate("SettingsPage", text)
@@ -200,6 +208,84 @@ pub fn fire_trigger(trigger: &str) {
     let rules = settings::automation_rules();
     for rule in matching_rules(&rules, trigger) {
         execute_rule(rule);
+    }
+}
+
+fn ring_connected_phones() -> Result<(), String> {
+    let Some(node) = crate::core_host::node() else {
+        return Err("core not ready".into());
+    };
+    let devices = node.paired_devices().map_err(|e| e.to_string())?;
+    for d in devices {
+        if matches!(d.link, nectarlink_core::LinkState::Online { .. }) {
+            let n = node.clone();
+            let id = d.id;
+            crate::core_host::spawn(async move {
+                let _ = n.ring(id, true).await;
+            });
+        }
+    }
+    Ok(())
+}
+
+fn notify_phones_priority(title: &str, body: &str) -> Result<(), String> {
+    let Some(node) = crate::core_host::node() else {
+        return Err("core not ready".into());
+    };
+    let clean_title = if title.trim().is_empty() { "PC Alert" } else { title.trim() };
+    let full_title = if body.trim().is_empty() {
+        clean_title.to_owned()
+    } else {
+        format!("{clean_title}: {}", body.trim())
+    };
+    let task = nectarlink_core::TaskNotify {
+        id: format!(
+            "auto:{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis())
+        ),
+        title: full_title,
+        active: false,
+        elapsed_ms: 0,
+        exit_code: Some(0),
+    };
+    crate::core_host::spawn(async move {
+        let _ = node.task_notify(None, task).await;
+    });
+    Ok(())
+}
+
+/// Evaluates enabled `"pc_notification"` or `"pc_notification:<filter>"` rules
+/// when a desktop notification arrives on this PC.
+pub fn on_pc_notification(app: &str, title: &str, body: &str) {
+    let rules = settings::automation_rules();
+    let app_l = app.to_lowercase();
+    let title_l = title.to_lowercase();
+    let body_l = body.to_lowercase();
+    for rule in rules.iter().filter(|r| r.enabled) {
+        let matched = if rule.trigger == TRIGGER_PC_NOTIFICATION {
+            true
+        } else if let Some(filter) = rule.trigger.strip_prefix("pc_notification:") {
+            let f = filter.trim().to_lowercase();
+            !f.is_empty() && (app_l.contains(&f) || title_l.contains(&f) || body_l.contains(&f))
+        } else {
+            false
+        };
+        if matched {
+            execute_rule(rule);
+        }
+    }
+}
+
+/// Runs an enabled automation rule by `id` (for phone notification actions).
+pub fn run_rule_by_id(id: &str) -> bool {
+    let rules = settings::automation_rules();
+    if let Some(rule) = rules.iter().find(|r| r.id == id && r.enabled) {
+        execute_rule(rule);
+        true
+    } else {
+        false
     }
 }
 
