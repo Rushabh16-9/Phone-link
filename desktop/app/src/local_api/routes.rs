@@ -21,6 +21,14 @@ pub(super) async fn route_request(req: HttpRequest) -> Reply {
         ("POST", "/v1/phone-toggle") => controls::set_toggle(&req.body).await,
         ("POST", "/v1/page") => pages::read(&req.body).await,
         ("POST", "/v1/page-action") => pages::act(&req.body).await,
+        ("GET", "/v1/pc-hud") => (200, "OK", json!({ "ok": true, "hud": crate::pc_hud::snapshot(24) })),
+        ("POST", "/v1/pc-window") => handle_pc_window(&req.body),
+        ("GET", "/v1/call-templates") => (200, "OK", json!({ "ok": true, "templates": crate::call_screening::default_templates() })),
+        ("POST", "/v1/ai/replies") => handle_ai_replies(&req.body),
+        ("POST", "/v1/ai/catch-me-up") => handle_ai_catch_me_up(&req.body),
+        ("GET", "/v1/search") => handle_search(&req.query),
+        ("GET", "/v1/scratchpad") => handle_get_scratchpad(&req.query),
+        ("POST", "/v1/scratchpad") => handle_post_scratchpad(&req.body),
         _ => (404, "Not Found", json!({ "ok": false, "error": "not_found" })),
     }
 }
@@ -537,4 +545,147 @@ async fn handle_get_messages(query: &HashMap<String, String>) -> (u16, &'static 
     threads.sort_by_key(|t| std::cmp::Reverse(t.0));
     let threads = threads.into_iter().map(|(_, t)| t).collect::<Vec<_>>();
     (200, "OK", json!({ "ok": true, "unreadTotal": unread_total, "threads": threads }))
+}
+
+fn handle_pc_window(body: &[u8]) -> Reply {
+    #[derive(Deserialize)]
+    struct Req {
+        id: isize,
+        action: String,
+    }
+    let Ok(req) = serde_json::from_slice::<Req>(body) else {
+        return (400, "Bad Request", json!({ "ok": false, "error": "invalid_json" }));
+    };
+    match crate::pc_hud::control_window(req.id, &req.action) {
+        Ok(()) => (200, "OK", json!({ "ok": true })),
+        Err(e) => (400, "Bad Request", json!({ "ok": false, "error": e })),
+    }
+}
+
+fn handle_ai_replies(body: &[u8]) -> Reply {
+    #[derive(Deserialize)]
+    struct Req {
+        #[serde(default)]
+        sender: String,
+        message: String,
+    }
+    let Ok(req) = serde_json::from_slice::<Req>(body) else {
+        return (400, "Bad Request", json!({ "ok": false, "error": "invalid_json" }));
+    };
+    let suggestions = crate::ai_assistant::suggest_replies(&req.sender, &req.message);
+    (200, "OK", json!({ "ok": true, "suggestions": suggestions }))
+}
+
+fn handle_ai_catch_me_up(body: &[u8]) -> Reply {
+    #[derive(Deserialize)]
+    struct ItemReq {
+        #[serde(default)]
+        app: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        text: String,
+    }
+    #[derive(Deserialize)]
+    struct Req {
+        #[serde(default)]
+        items: Vec<ItemReq>,
+        #[serde(default)]
+        model: Option<String>,
+    }
+    let Ok(req) = serde_json::from_slice::<Req>(body) else {
+        return (400, "Bad Request", json!({ "ok": false, "error": "invalid_json" }));
+    };
+    let items: Vec<crate::ai_assistant::DigestItem> = req
+        .items
+        .into_iter()
+        .map(|i| crate::ai_assistant::DigestItem {
+            app: i.app,
+            title: i.title,
+            text: i.text,
+        })
+        .collect();
+    let summary = crate::ai_assistant::catch_me_up(&items, req.model.as_deref());
+    (200, "OK", json!({ "ok": true, "summary": summary }))
+}
+
+fn handle_search(query: &HashMap<String, String>) -> Reply {
+    let q = query.get("q").map(String::as_str).unwrap_or("").trim();
+    if q.is_empty() {
+        return (200, "OK", json!({ "ok": true, "hits": [] }));
+    }
+    let q_lower = q.to_lowercase();
+    let mut candidates = Vec::new();
+    if let Some(host) = crate::core_host::try_host() {
+        let store = nectarlink_core::scratchpad::ScratchpadStore::open(
+            &host.data_dir,
+            nectarlink_core::default_protector(),
+        );
+        for note in store.search(q) {
+            let score = crate::smart_search::score_match(&q_lower, &note.title, &note.body);
+            candidates.push(crate::smart_search::SearchHit {
+                source: crate::smart_search::SearchSource::Scratchpad,
+                title: note.title,
+                snippet: note.body,
+                timestamp: note.updated_at,
+                score,
+            });
+        }
+    }
+    let hits = crate::smart_search::rank_hits(candidates, 25);
+    (200, "OK", json!({ "ok": true, "hits": hits }))
+}
+
+fn handle_get_scratchpad(query: &HashMap<String, String>) -> Reply {
+    let Some(host) = crate::core_host::try_host() else {
+        return (503, "Service Unavailable", json!({ "ok": false, "error": "not_ready" }));
+    };
+    let store = nectarlink_core::scratchpad::ScratchpadStore::open(
+        &host.data_dir,
+        nectarlink_core::default_protector(),
+    );
+    let q = query.get("q").map(String::as_str).unwrap_or("");
+    let notes = store.search(q);
+    (200, "OK", json!({ "ok": true, "notes": notes }))
+}
+
+fn handle_post_scratchpad(body: &[u8]) -> Reply {
+    #[derive(Deserialize)]
+    struct Req {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        delete: bool,
+    }
+    let Ok(req) = serde_json::from_slice::<Req>(body) else {
+        return (400, "Bad Request", json!({ "ok": false, "error": "invalid_json" }));
+    };
+    let Some(host) = crate::core_host::try_host() else {
+        return (503, "Service Unavailable", json!({ "ok": false, "error": "not_ready" }));
+    };
+    let store = nectarlink_core::scratchpad::ScratchpadStore::open(
+        &host.data_dir,
+        nectarlink_core::default_protector(),
+    );
+    if req.delete {
+        let Some(id) = req.id.as_deref() else {
+            return (400, "Bad Request", json!({ "ok": false, "error": "missing_id" }));
+        };
+        return match store.delete(id) {
+            Ok(removed) => (200, "OK", json!({ "ok": true, "deleted": removed })),
+            Err(e) => (500, "Internal Server Error", json!({ "ok": false, "error": e.to_string() })),
+        };
+    }
+    match store.upsert(req.id.as_deref(), &req.title, &req.body, req.pinned, req.tags) {
+        Ok(note) => (200, "OK", json!({ "ok": true, "note": note })),
+        Err(e) => (500, "Internal Server Error", json!({ "ok": false, "error": e.to_string() })),
+    }
 }

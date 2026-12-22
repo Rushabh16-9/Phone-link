@@ -264,11 +264,35 @@ pub async fn start_on_port(port: u16, token: String) -> std::io::Result<(SocketA
     Ok((addr, ServerHandle { port: actual_port, shutdown: Some(tx), task: Some(task) }))
 }
 
+/// Returns `true` if `host` is strictly a loopback host (with optional `:port`).
+pub(super) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else { return false };
+        return addr == "::1" && (after.is_empty() || after.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok()));
+    }
+    let name = match trimmed.rsplit_once(':') {
+        Some((h, port)) if port.parse::<u16>().is_ok() => h,
+        _ => trimmed,
+    };
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
 /// The answer to an authenticated request, or why there's none.
 pub(super) async fn answer(req: HttpRequest, expected_token: &str) -> Reply {
     // 1. Reject browser cross-origin requests carrying an `Origin` header.
     if req.headers.contains_key("origin") {
         return (403, "Forbidden", json!({ "ok": false, "error": "forbidden" }));
+    }
+
+    // 2. Reject non-loopback `Host` headers (DNS rebinding defense-in-depth).
+    if let Some(host) = req.headers.get("host")
+        && !is_loopback_host(host)
+    {
+        return (403, "Forbidden", json!({ "ok": false, "error": "forbidden_host" }));
     }
 
     // 2. Verify `Authorization: Bearer <token>` in constant time.

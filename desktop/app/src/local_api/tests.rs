@@ -354,8 +354,17 @@ async fn only_an_authenticated_request_without_an_origin_reaches_its_route() {
     assert_eq!(body["api"], API_LEVEL);
     let (code, _, _) = answer(request(&[]), &token).await;
     assert_eq!(code, 401);
-    let (code, _, _) = answer(request(&[bearer, ("origin", "https://example.com".into())]), &token).await;
+    let (code, _, _) = answer(request(&[bearer.clone(), ("origin", "https://example.com".into())]), &token).await;
     assert_eq!(code, 403);
+
+    // Non-loopback Host header (DNS rebinding) is also blocked with 403.
+    let (code, _, _) = answer(request(&[bearer, ("host", "evil.example:53320".into())]), &token).await;
+    assert_eq!(code, 403);
+
+    assert!(is_loopback_host("127.0.0.1:53320"));
+    assert!(is_loopback_host("localhost:53320"));
+    assert!(is_loopback_host("[::1]:53320"));
+    assert!(!is_loopback_host("evil.example"));
 }
 
 #[tokio::test]
