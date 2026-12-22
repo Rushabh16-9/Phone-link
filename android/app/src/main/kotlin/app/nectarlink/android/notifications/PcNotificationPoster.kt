@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import app.nectarlink.android.NectarlinkApplication
 import app.nectarlink.android.R
@@ -103,6 +104,11 @@ class PcNotificationPoster(context: Context) {
         if (body.length > 48) {
             builder.setStyle(NotificationCompat.BigTextStyle().bigText(body))
         }
+        n.image?.let { imgBytes ->
+            runCatching { decodeLargeIcon(imgBytes) }.getOrNull()?.let { bmp ->
+                builder.setStyle(NotificationCompat.BigPictureStyle().bigPicture(bmp).setSummaryText(body.takeIf(String::isNotBlank)))
+            }
+        }
         if (n.`when` > 0L) {
             builder.setWhen(n.`when`).setShowWhen(true)
         }
@@ -110,6 +116,35 @@ class PcNotificationPoster(context: Context) {
             runCatching { decodeLargeIcon(iconBytes) }
                 .getOrNull()
                 ?.let(builder::setLargeIcon)
+        }
+        n.actions.take(MAX_SHOWN_ACTIONS).forEachIndexed { index, action ->
+            val actionIntent = Intent(context, ActionReceiver::class.java)
+                .putExtra(ActionReceiver.EXTRA_DEVICE, deviceId)
+                .putExtra(ActionReceiver.EXTRA_KEY, n.key)
+                .putExtra(ActionReceiver.EXTRA_ACTION, action.id)
+                .putExtra(ActionReceiver.EXTRA_NOTIFICATION_ID, notificationId(deviceId, n.key))
+            val flags = if (action.reply && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            }
+            val pi = runCatching {
+                PendingIntent.getBroadcast(
+                    context,
+                    (deviceId + ":" + n.key + ":" + index).hashCode(),
+                    actionIntent,
+                    flags,
+                )
+            }.getOrNull() ?: return@forEachIndexed
+            val actionBuilder = NotificationCompat.Action.Builder(0, action.title, pi)
+            if (action.reply) {
+                actionBuilder.addRemoteInput(
+                    RemoteInput.Builder(ActionReceiver.KEY_REPLY)
+                        .setLabel(action.title)
+                        .build(),
+                )
+            }
+            builder.addAction(actionBuilder.build())
         }
 
         runCatching { nm.notify(notificationId(deviceId, n.key), builder.build()) }
@@ -154,6 +189,7 @@ class PcNotificationPoster(context: Context) {
     companion object {
         const val CHANNEL_ID = "pc_notifications"
         const val PEER_CHANNEL_ID = "peer_notifications"
+        private const val MAX_SHOWN_ACTIONS = 3
 
         /** Large icons are shown small; decoding one bigger than this only spends memory. */
         private const val ICON_PX = 256
@@ -187,6 +223,35 @@ class PcNotificationPoster(context: Context) {
         companion object {
             const val EXTRA_DEVICE = "device"
             const val EXTRA_KEY = "key"
+        }
+    }
+
+    /** The user tapped an action button or sent an inline reply on a forwarded PC/peer notification. */
+    class ActionReceiver : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val device = intent.getStringExtra(EXTRA_DEVICE) ?: return
+            val key = intent.getStringExtra(EXTRA_KEY) ?: return
+            val action = intent.getStringExtra(EXTRA_ACTION) ?: return
+            val reply = RemoteInput.getResultsFromIntent(intent)
+                ?.getCharSequence(KEY_REPLY)
+                ?.toString()
+                ?.takeIf { it.isNotBlank() }
+            (context.applicationContext as NectarlinkApplication).core
+                .runPeerNotificationAction(device, key, action, reply)
+            val notifId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, 0)
+            if (notifId != 0) {
+                runCatching {
+                    context.getSystemService(NotificationManager::class.java)?.cancel(notifId)
+                }
+            }
+        }
+
+        companion object {
+            const val EXTRA_DEVICE = "device"
+            const val EXTRA_KEY = "key"
+            const val EXTRA_ACTION = "action"
+            const val EXTRA_NOTIFICATION_ID = "notification_id"
+            const val KEY_REPLY = "reply_text"
         }
     }
 }

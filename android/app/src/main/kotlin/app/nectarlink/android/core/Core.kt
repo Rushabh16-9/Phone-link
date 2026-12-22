@@ -1583,6 +1583,11 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
         command { it.dismissPeerNotification(id, key) }
     }
 
+    /** Runs an action button or inline reply on a paired device's notification. */
+    fun runPeerNotificationAction(id: String, key: String, action: String, reply: String? = null) {
+        command { it.runPeerNotificationAction(id, key, action, reply) }
+    }
+
     /** Stops this phone's microphone stream to [pcId] and tells the PC. */
     fun micStop(pcId: String) {
         command { it.micStop(pcId) }
